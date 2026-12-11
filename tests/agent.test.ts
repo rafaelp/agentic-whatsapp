@@ -597,6 +597,13 @@ describe('Agent', () => {
       expect(hookRunner.requests).toHaveLength(2);
     });
 
+    it('runs no hook on a file the agent sent itself', async () => {
+      const { hookRunner, decider, deliver } = await setupHooks();
+      await deliver(pdf({ Text: '🤖 Ane: o boleto que você pediu' }));
+      expect(hookRunner.requests).toHaveLength(0);
+      expect(decider.prompts).toHaveLength(0);
+    });
+
     it('tells the owner when the skill is missing or the hook fails, and runs nothing in a dry run', async () => {
       const missing = await setupHooks({ skill: false });
       await missing.deliver(pdf());

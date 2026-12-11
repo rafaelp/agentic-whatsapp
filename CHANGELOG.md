@@ -118,6 +118,8 @@ Every version published to npm has a matching `v` tag and GitHub release with th
 
 ### Fixed
 
+- Media hooks no longer run on a file the agent sent itself, such as an image it made and sent to
+  its home chat, which came back as the owner's message.
 - A decision whose structured output lost a field, such as a reply without its text, now uses the
   written answer when that one has more valid actions. A voice note in the home chat went
   unanswered because of it.

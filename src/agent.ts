@@ -161,7 +161,8 @@ export class Agent {
       sender: message.fromMe ? 'me' : message.senderName || message.sender || undefined,
       media: message.mediaType || undefined,
     };
-    const hooks = this.hooksFor(message);
+    // A file the agent itself sent, such as an image it made, comes back as the owner's: no hooks.
+    const hooks = message.fromMe && this.isAgentOutgoing(message) ? [] : this.hooksFor(message);
     if (hooks.length > 0) {
       this.enqueueHooks(message, hooks);
       // A file the hooks handle reaches a decision only with a caption, which says something more.
