@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
-import { AGENT_NAME_PATTERN, ConfigError, defaultConfigPath, loadConfig } from './config.js';
+import { AGENT_NAME_PATTERN, agentConfig, allAgents, ConfigError, defaultConfigPath, loadConfig } from './config.js';
 import { createEngine, engineLabel } from './engine.js';
 import { createLogger } from './log.js';
 import { createNotifier } from './notify.js';
@@ -13,6 +13,7 @@ import { systemPrompt } from './prompt.js';
 import { runAgent, StartupError } from './run.js';
 import { cliCheck, serveCli } from './commands.js';
 import { serveSettings } from './settings-mcp.js';
+import { tasksCommand } from './tasks-cli.js';
 import { Store } from './db.js';
 import { mcpCommand, skillsCommand, splitConfigOption } from './manage.js';
 import { costReport } from './report.js';
@@ -57,11 +58,12 @@ Commands:
   logs        Watch everything the agent does, live (--all, --no-text, --lines N, --verbose; --raw for the raw log)
   push-setup  Ask for your Pushover user key and API token, check them and save them in [push]
   push-test   Send a test push through Pushover, as set in [push]
-  costs       Tokens and costs of today, this week, this month (--days N, --by day|chat|model|purpose, --json)
+  costs       Tokens and costs of today, this week, this month (--days N, --by day|chat|model|purpose|agent, --json)
   mcp         Manage the MCP servers the agent may use (list, add, show, tools, scope, enable, disable, remove)
   skills      Manage the agent's skills (list, add, show, scope, enable, disable, remove)
-  settings-mcp  The MCP server with the agent's own settings; Antigravity starts it (--dry-run)
-  cli-mcp     The MCP server that runs the programs [cli] allows; Antigravity starts it (--dry-run)
+  tasks       Scheduled tasks of an agent (list, add, cancel; --agent), e.g. for a script to tell the agent something
+  settings-mcp  The MCP server with the agent's own settings; Antigravity starts it (--agent, --dry-run)
+  cli-mcp     The MCP server that runs the programs [cli] allows; Antigravity starts it (--agent, --dry-run)
   print       Print the plist that "install" writes
   help        Show this help
   version     Show the version
@@ -83,11 +85,12 @@ async function main(argv: string[]): Promise<number> {
     process.stdout.write(usage(version));
     return 0;
   }
-  if (command === 'mcp' || command === 'skills') {
+  if (command === 'mcp' || command === 'skills' || command === 'tasks') {
     // Their own flags, such as those of an MCP server command, are not the CLI's.
     const { config, args } = splitConfigOption(command, rest);
     const loaded = await loadConfig(resolve(config ?? defaultConfigPath()));
-    const lines = command === 'mcp' ? await mcpCommand(loaded, args) : await skillsCommand(loaded, args);
+    const lines =
+      command === 'mcp' ? await mcpCommand(loaded, args) : command === 'skills' ? await skillsCommand(loaded, args) : tasksCommand(loaded, args);
     process.stdout.write(`${lines.join('\n')}\n`);
     return 0;
   }
@@ -114,6 +117,7 @@ async function main(argv: string[]): Promise<number> {
       days: { type: 'string', default: '7' },
       by: { type: 'string', default: 'day' },
       json: { type: 'boolean', default: false },
+      agent: { type: 'string', default: '' },
     },
   });
   const configFile = resolve(values.config ?? defaultConfigPath());
@@ -195,8 +199,8 @@ async function main(argv: string[]): Promise<number> {
     }
     case 'costs': {
       const by = values.by;
-      if (by !== 'day' && by !== 'chat' && by !== 'model' && by !== 'purpose') {
-        process.stderr.write('--by takes day, chat, model or purpose\n');
+      if (by !== 'day' && by !== 'chat' && by !== 'model' && by !== 'purpose' && by !== 'agent') {
+        process.stderr.write('--by takes day, chat, model, purpose or agent\n');
         return 2;
       }
       const days = Number.parseInt(values.days, 10);
@@ -210,10 +214,10 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case 'cli-mcp':
-      await serveCli(await loadConfig(configFile), { dryRun: values['dry-run'], version });
+      await serveCli(agentConfig(await loadConfig(configFile), values.agent), { dryRun: values['dry-run'], version });
       return 0;
     case 'settings-mcp': {
-      const config = await loadConfig(configFile);
+      const config = agentConfig(await loadConfig(configFile), values.agent);
       await serveSettings(config, {
         dryRun: values['dry-run'],
         version,
@@ -349,6 +353,19 @@ async function check(configFile: string, callModel: boolean): Promise<number> {
     `${config.routing.directMessages ? 'every one-to-one chat' : `${config.routing.directAllowlist.length} allowlisted one-to-one chat(s)`}, ` +
       `${config.routing.groupAllowlist.length} allowlisted group(s), plus your commands`,
   );
+  for (const agent of config.agents) {
+    const { routing } = agent;
+    const parts = [
+      agent.agent.homeChat === '' ? 'no home chat' : `home chat ${agent.agent.homeChat}`,
+      `${routing.groupAllowlist.length} group(s) and ${routing.directAllowlist.length} one-to-one chat(s)`,
+      `model ${agent.engine.model}`,
+      `${agent.cli.allow.length} [cli] rule(s)`,
+      `${agent.toolAllow?.skills?.length ?? 0} skill(s) and ${agent.toolAllow?.mcpServers?.length ?? 0} MCP server(s) listed`,
+      `instructions in ${agent.paths.instructionsFile}`,
+    ];
+    if (agent.agent.homeChat === '') note('agent', `${agent.agent.name} (@${agent.agent.name.toLowerCase()}): ${parts.join(', ')}`);
+    else report(true, 'agent', `${agent.agent.name} (@${agent.agent.name.toLowerCase()}): ${parts.join(', ')}`);
+  }
 
   const wacli = new Wacli(config.wacli.command, config.wacli.store);
   try {
@@ -386,6 +403,14 @@ async function check(configFile: string, callModel: boolean): Promise<number> {
       if (server.transport === 'stdio' && resolveExecutable(server.command) === null) {
         report(false, 'mcp', `${server.name}: ${server.command} was not found`);
       }
+    }
+    for (const agent of allAgents(config)) {
+      const listed = agent.toolAllow ?? {};
+      const missing = [
+        ...(listed.skills ?? []).filter((name) => !skills.some((skill) => skill.name === name)).map((name) => `skill ${name}`),
+        ...(listed.mcpServers ?? []).filter((name) => !servers.some((server) => server.name === name)).map((name) => `MCP server ${name}`),
+      ];
+      if (missing.length > 0) note('agent', `${agent.agent.name} lists what is not installed or is disabled: ${missing.join(', ')}`);
     }
   } finally {
     store.close();

@@ -1,4 +1,4 @@
-import type { Config } from './config.js';
+import { allAgents, type Config } from './config.js';
 import { dayKey } from './time.js';
 import {
   formatMoney,
@@ -14,8 +14,8 @@ import {
   type UsageLedger,
 } from './usage.js';
 
-export type Breakdown = 'day' | 'chat' | 'model' | 'purpose';
-export const BREAKDOWNS: readonly Breakdown[] = ['day', 'chat', 'model', 'purpose'];
+export type Breakdown = 'day' | 'chat' | 'model' | 'purpose' | 'agent';
+export const BREAKDOWNS: readonly Breakdown[] = ['day', 'chat', 'model', 'purpose', 'agent'];
 
 const PURPOSES: Record<string, string> = { decision: 'decisions', image: 'images', audio: 'audio', hook: 'hooks', task: 'scheduled tasks' };
 
@@ -29,13 +29,18 @@ export interface ReportOptions {
 const EMPTY: Totals = { calls: 0, inputTokens: 0, outputTokens: 0, thinkingTokens: 0, cachedTokens: 0, cost: 0 };
 
 /** The totals of the last days by one key; every day is listed, with or without calls. */
-function breakdownGroups(ledger: UsageLedger | undefined, by: Breakdown, days: readonly string[], since: string): Group[] {
+function breakdownGroups(config: Config, ledger: UsageLedger | undefined, by: Breakdown, days: readonly string[], since: string): Group[] {
   const groups = ledger?.breakdown(by, since) ?? [];
   if (by === 'day') {
     const found = new Map(groups.map((group) => [group.key, group]));
     return days.map((day): Group => found.get(day) ?? { ...EMPTY, key: day, label: day });
   }
   if (by === 'purpose') return groups.map((group) => ({ ...group, label: PURPOSES[group.key] ?? group.key }));
+  if (by === 'agent') {
+    // A key no longer in [agents] keeps its key as its label.
+    const names = new Map(allAgents(config).map((agent) => [agent.agentId, agent.agent.name]));
+    return groups.map((group) => ({ ...group, label: names.get(group.key) ?? group.key }));
+  }
   return groups;
 }
 
@@ -86,7 +91,7 @@ export function costSummary(
     since,
     breakdowns: Object.fromEntries(
       BREAKDOWNS.map((by) => {
-        const groups = breakdownGroups(ledger, by, days, since);
+        const groups = breakdownGroups(config, ledger, by, days, since);
         return [by, by === 'day' ? groups : groups.slice(0, options.maxGroups)];
       }),
     ),
@@ -104,7 +109,7 @@ export function costReport(config: Config, ledger: UsageLedger | undefined, now:
 
   const rows = periodRows(config, ledger, now);
   const allTime = ledger?.totals('all') ?? EMPTY;
-  const groups = breakdownGroups(ledger, options.by, days, since);
+  const groups = breakdownGroups(config, ledger, options.by, days, since);
 
   const prices = pricesFor(engine.model, costs);
   if (options.json) {

@@ -8,6 +8,21 @@ Every version published to npm has a matching `v` tag and GitHub release with th
 
 ### Added
 
+- More than one agent on one WhatsApp account: each table of `[agents]` is another agent, such as
+  one for a project, with its own name, home chat, instructions, chats, model, `[cli]`, skills, MCP
+  servers, hooks and scheduled tasks. Every message goes to one agent: the one you mention, or the
+  one whose chat it is, or else the main agent. They share the wacli sync, the database and the
+  budget; `agentic-whatsapp costs --by agent` shows what each one spent.
+- `agent.home_commands = "everyone"`: every person in the home group can give the agent commands,
+  with its tools but without its settings or instructions. `agent.send_outside_home = false`: the
+  agent writes and reacts only in its home chat. `cli.senders`: allow rules that run only for some
+  people. An agent of `[agents]` takes its own `timeout_seconds`.
+- `cli.on_messages`: `[cli]` rules the agent may also run on the messages of the chats it follows,
+  such as notes, not only on commands.
+- Repeating tasks: `schedule_task` takes `repeat` (`daily` or `weekly`), and the task comes back at
+  the same time until cancelled.
+- `agentic-whatsapp tasks list|add|cancel [--agent ID]`: scheduled tasks from the command line, so a
+  script can have the agent tell you something when it happens.
 - A SQLite database (`agentic-whatsapp.db` in the state folder), on the SQLite built into Node: every
   message the agent was given, every batch and its decision, every model call with its tokens, cost,
   tools, prompt and answer, and everything it sent. `[storage] save_text = false` keeps no text, and

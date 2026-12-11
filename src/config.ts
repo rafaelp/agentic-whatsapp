@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { parse } from 'smol-toml';
 import { type CommandRule, parseCommandRule } from './command-rules.js';
 import { isValidTimeZone, systemTimeZone } from './time.js';
@@ -20,6 +20,16 @@ export interface AgentConfig {
   doneReaction: string;
   /** Show in the stream the messages other people delete, with their text. */
   streamDeleted: boolean;
+  /**
+   * Who gives commands in the home chat: "owner", only the owner's messages; "everyone", the
+   * messages of every person in it too, without the owner's own powers (settings and instructions).
+   */
+  homeCommands: 'owner' | 'everyone';
+  /**
+   * Off: the agent sends nothing outside its home chat, not even a reaction; replies elsewhere
+   * become suggestions in the home chat.
+   */
+  sendOutsideHome: boolean;
 }
 
 export interface RoutingConfig {
@@ -135,6 +145,16 @@ const TRANSCRIPT_DESTINATIONS: readonly TranscriptDestination[] = ['home', 'stre
 export interface CliConfig {
   allow: CommandRule[];
   deny: CommandRule[];
+  /**
+   * Allow rules that run only for some people, by the rule's text: "owner" and the JIDs of the
+   * people of the home chat. Every person whose command is in the batch must be listed.
+   */
+  senders: Record<string, string[]>;
+  /**
+   * Allow rules the agent may also run on the messages of the chats it follows, not only on
+   * commands, such as appending notes to a log. Everything else runs for commands only.
+   */
+  onMessages: string[];
   /** "commands": a command the owner typed, in any chat. "home": only in the home chat. */
   scope: 'commands' | 'home';
   timeoutSeconds: number;
@@ -164,10 +184,21 @@ const HOOK_CHATS: readonly HookChat[] = ['home', 'direct', 'group'];
 const HOOK_MEDIA: readonly HookMedia[] = ['image', 'audio', 'video', 'document'];
 const HOOK_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
+/** The skills and MCP servers an agent may use, by name; a list left out allows every enabled one. */
+export interface ToolAllow {
+  skills?: string[];
+  mcpServers?: string[];
+}
+
 export interface Paths {
   configFile: string;
   instructionsFile: string;
   stateDir: string;
+  /**
+   * This agent's own folder: the engine's workspaces and the history of its instructions. The
+   * state folder for the main agent, `agents/<id>` in it for the others.
+   */
+  agentDir: string;
   healthFile: string;
   /** SQLite database with messages, decisions, calls and costs, skills and MCP servers. */
   database: string;
@@ -195,6 +226,48 @@ export interface Config {
   cli: CliConfig;
   hooks: HookConfig[];
   paths: Paths;
+  /** '' for the main agent, set by [agent]; the key of its table for an agent of [agents]. */
+  agentId: string;
+  /**
+   * The skills and MCP servers this agent may use. The main agent uses every enabled one unless
+   * [agent] lists them; an agent of [agents] uses only those it lists.
+   */
+  toolAllow?: ToolAllow;
+  /**
+   * The agents of [agents], each as a whole config: its own [agent], [routing], [cli] and
+   * [[hooks]], the rest shared with the main agent. Empty in their own configs.
+   */
+  agents: Config[];
+}
+
+/** The key of an agent in [agents], such as "ananda" in [agents.ananda]. */
+export const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** Every agent of a config: the main one first, then those of [agents]. */
+export function allAgents(config: Config): Config[] {
+  return [config, ...config.agents];
+}
+
+/**
+ * The config of one agent: the main one for '' (or its own id), one of [agents] by its key.
+ * Built-in servers started by agy pass it as --agent.
+ */
+export function agentConfig(config: Config, agentId: string): Config {
+  if (agentId === '' || agentId === config.agentId) return config;
+  const agent = config.agents.find((candidate) => candidate.agentId === agentId);
+  if (agent === undefined) {
+    const known = config.agents.map((candidate) => candidate.agentId);
+    throw new ConfigError(
+      `No agent ${JSON.stringify(agentId)} in [agents]${known.length === 0 ? '' : `; there are ${known.join(', ')}`}`,
+    );
+  }
+  return agent;
+}
+
+/** The agent whose home chat this is, if any. */
+export function homeChatAgent(config: Config, chat: string): Config | undefined {
+  if (chat === '') return undefined;
+  return allAgents(config).find((agent) => agent.agent.homeChat === chat);
 }
 
 export class ConfigError extends Error {
@@ -264,58 +337,22 @@ export function parseConfig(
   const root = new Section(raw, '');
 
   const agentSection = root.section('agent');
-  const name = agentSection.string('name').trim();
-  if (!AGENT_NAME_PATTERN.test(name)) {
-    throw new ConfigError(
-      `agent.name must be 2 to 32 letters, digits, "_" or "-" (got ${JSON.stringify(name)})`,
-    );
-  }
-  const timezone = agentSection.string('timezone', systemTimeZone()).trim();
-  if (!isValidTimeZone(timezone)) {
-    throw new ConfigError(`agent.timezone is not a valid IANA time zone: ${JSON.stringify(timezone)}`);
-  }
-  const homeChat = agentSection.string('home_chat', '').trim();
-  if (homeChat !== '') requireJid(homeChat, 'agent.home_chat');
-  const agent: AgentConfig = {
-    name,
-    language: agentSection.string('language', 'en').trim(),
-    timezone,
-    homeChat,
-    messagePrefix: agentSection.string('message_prefix', defaultMessagePrefix(name)),
-    settingsTools: agentSection.boolean('settings_tools', true),
-    workingReaction: agentSection.string('working_reaction', '✨').trim(),
-    doneReaction: agentSection.string('done_reaction', '✅').trim(),
-    streamDeleted: agentSection.boolean('stream_deleted', true),
+  const agent = parseAgent(agentSection, {
+    language: 'en',
+    timezone: systemTimeZone(),
+    settingsTools: true,
+    workingReaction: '✨',
+    doneReaction: '✅',
+    streamDeleted: true,
+  });
+  // With several agents, the main one can keep to its own skills and servers too.
+  const mainTools: ToolAllow = {
+    ...(agentSection.has('skills') ? { skills: [...new Set(agentSection.strings('skills', []))] } : {}),
+    ...(agentSection.has('mcp_servers') ? { mcpServers: [...new Set(agentSection.strings('mcp_servers', []))] } : {}),
   };
   agentSection.finish();
 
-  const routingSection = root.section('routing');
-  const routing: RoutingConfig = {
-    directMessages: routingSection.boolean('direct_messages', false),
-    directAllowlist: routingSection.strings('direct_allowlist', []),
-    groupAllowlist: routingSection.strings('group_allowlist', []),
-    autoReplyChats: routingSection.strings('auto_reply_chats', []),
-    debounceSeconds: routingSection.integer('debounce_seconds', 15, 0, 600),
-    maxMessageAgeMinutes: routingSection.integer('max_message_age_minutes', 60, 0, 10_080),
-  };
-  for (const group of routing.groupAllowlist) {
-    if (!group.endsWith('@g.us')) {
-      throw new ConfigError(
-        `routing.group_allowlist takes group JIDs ending in @g.us, and ${JSON.stringify(group)} is not one. ` +
-          'Group names are not accepted because anyone in a group can rename it. List your groups with: wacli groups list',
-      );
-    }
-  }
-  for (const chat of routing.directAllowlist) {
-    if (!/@(s\.whatsapp\.net|lid)$/.test(chat)) {
-      throw new ConfigError(
-        `routing.direct_allowlist takes contact JIDs ending in @s.whatsapp.net or @lid, and ${JSON.stringify(chat)} is not one. ` +
-          'Find them with: wacli chats list',
-      );
-    }
-  }
-  for (const chat of routing.autoReplyChats) requireJid(chat, 'routing.auto_reply_chats');
-  routingSection.finish();
+  const routing = parseRouting(root.section('routing'), { debounceSeconds: 15, maxMessageAgeMinutes: 60, main: true });
 
   const engineSection = root.section('engine');
   const kind = engineSection.string('kind', 'antigravity').trim();
@@ -411,29 +448,181 @@ export function parseConfig(
   }
   mediaSection.finish();
 
-  const cliSection = root.section('cli');
+  const cli = parseCli(root.section('cli'));
+  const hooks = parseHooks(root);
+  const agentsSection = root.section('agents');
+  const agentSections = agentsSection.subsections();
+  agentsSection.finish();
+  root.finish();
+
+  const logDir = location.logDir ?? join(location.stateDir, 'logs');
+  const main: Config = {
+    agent,
+    routing,
+    engine,
+    wacli,
+    service,
+    push,
+    costs,
+    storage,
+    media,
+    cli,
+    hooks,
+    paths: {
+      configFile: location.configFile,
+      instructionsFile: join(dirname(location.configFile), 'instructions.md'),
+      stateDir: location.stateDir,
+      agentDir: location.stateDir,
+      healthFile: join(location.stateDir, 'health.json'),
+      database: join(location.stateDir, 'agentic-whatsapp.db'),
+      skillsDir: join(location.stateDir, 'skills'),
+      mediaDir: join(location.stateDir, 'media'),
+      logDir,
+      agentLog: join(logDir, 'agent.log'),
+      launchdLog: join(logDir, 'launchd.log'),
+    },
+    agentId: '',
+    ...(Object.keys(mainTools).length > 0 ? { toolAllow: mainTools } : {}),
+    agents: [],
+  };
+  main.agents = agentSections.map(([id, section]) => parseExtraAgent(id, section, main));
+  checkAgents(main);
+  return main;
+}
+
+/** Defaults of the [agent] keys, from the code for the main agent and from it for the others. */
+interface AgentDefaults {
+  language: string;
+  timezone: string;
+  settingsTools: boolean;
+  workingReaction: string;
+  doneReaction: string;
+  streamDeleted: boolean;
+}
+
+/** The keys of [agent], which a table of [agents] also takes. Leaves the section open for more. */
+function parseAgent(section: Section, defaults: AgentDefaults): AgentConfig {
+  const name = section.string('name').trim();
+  if (!AGENT_NAME_PATTERN.test(name)) {
+    throw new ConfigError(
+      `${section.label('name')} must be 2 to 32 letters, digits, "_" or "-" (got ${JSON.stringify(name)})`,
+    );
+  }
+  const timezone = section.string('timezone', defaults.timezone).trim();
+  if (!isValidTimeZone(timezone)) {
+    throw new ConfigError(`${section.label('timezone')} is not a valid IANA time zone: ${JSON.stringify(timezone)}`);
+  }
+  const homeChat = section.string('home_chat', '').trim();
+  if (homeChat !== '') requireJid(homeChat, section.label('home_chat'));
+  const homeCommands = section.string('home_commands', 'owner').trim();
+  if (homeCommands !== 'owner' && homeCommands !== 'everyone') {
+    throw new ConfigError(`${section.label('home_commands')} must be "owner" or "everyone", got ${JSON.stringify(homeCommands)}`);
+  }
+  if (homeCommands === 'everyone' && !homeChat.endsWith('@g.us')) {
+    throw new ConfigError(`${section.label('home_commands')} = "everyone" needs a group as home_chat`);
+  }
+  const sendOutsideHome = section.boolean('send_outside_home', true);
+  if (!sendOutsideHome && homeChat === '') {
+    throw new ConfigError(`${section.label('send_outside_home')} = false needs a home_chat`);
+  }
+  return {
+    name,
+    language: section.string('language', defaults.language).trim(),
+    timezone,
+    homeChat,
+    messagePrefix: section.string('message_prefix', defaultMessagePrefix(name)),
+    settingsTools: section.boolean('settings_tools', defaults.settingsTools),
+    workingReaction: section.string('working_reaction', defaults.workingReaction).trim(),
+    doneReaction: section.string('done_reaction', defaults.doneReaction).trim(),
+    streamDeleted: section.boolean('stream_deleted', defaults.streamDeleted),
+    homeCommands,
+    sendOutsideHome,
+  };
+}
+
+/**
+ * [routing]. Only the main agent takes direct_messages: the agents of [agents] read just the
+ * chats they list, and the main agent every chat no other agent has.
+ */
+function parseRouting(
+  section: Section,
+  defaults: { debounceSeconds: number; maxMessageAgeMinutes: number; main: boolean },
+): RoutingConfig {
+  const routing: RoutingConfig = {
+    directMessages: defaults.main ? section.boolean('direct_messages', false) : false,
+    directAllowlist: section.strings('direct_allowlist', []),
+    groupAllowlist: section.strings('group_allowlist', []),
+    autoReplyChats: section.strings('auto_reply_chats', []),
+    debounceSeconds: section.integer('debounce_seconds', defaults.debounceSeconds, 0, 600),
+    maxMessageAgeMinutes: section.integer('max_message_age_minutes', defaults.maxMessageAgeMinutes, 0, 10_080),
+  };
+  for (const group of routing.groupAllowlist) {
+    if (!group.endsWith('@g.us')) {
+      throw new ConfigError(
+        `${section.label('group_allowlist')} takes group JIDs ending in @g.us, and ${JSON.stringify(group)} is not one. ` +
+          'Group names are not accepted because anyone in a group can rename it. List your groups with: wacli groups list',
+      );
+    }
+  }
+  for (const chat of routing.directAllowlist) {
+    if (!/@(s\.whatsapp\.net|lid)$/.test(chat)) {
+      throw new ConfigError(
+        `${section.label('direct_allowlist')} takes contact JIDs ending in @s.whatsapp.net or @lid, and ${JSON.stringify(chat)} is not one. ` +
+          'Find them with: wacli chats list',
+      );
+    }
+  }
+  for (const chat of routing.autoReplyChats) requireJid(chat, section.label('auto_reply_chats'));
+  section.finish();
+  return routing;
+}
+
+function parseCli(section: Section): CliConfig {
   const rules = (key: string): CommandRule[] =>
-    cliSection.strings(key, []).map((text) => {
+    section.strings(key, []).map((text) => {
       const rule = parseCommandRule(text);
-      if (typeof rule === 'string') throw new ConfigError(`cli.${key}: ${rule}`);
+      if (typeof rule === 'string') throw new ConfigError(`${section.label(key)}: ${rule}`);
       return rule;
     });
-  const scope = cliSection.string('scope', 'commands').trim();
+  const scope = section.string('scope', 'commands').trim();
   if (scope !== 'commands' && scope !== 'home') {
-    throw new ConfigError(`cli.scope must be "commands" or "home", got ${JSON.stringify(scope)}`);
+    throw new ConfigError(`${section.label('scope')} must be "commands" or "home", got ${JSON.stringify(scope)}`);
+  }
+  const allow = rules('allow');
+  const senders = section.stringLists('senders');
+  for (const [rule, people] of Object.entries(senders)) {
+    if (!allow.some((candidate) => candidate.text === rule)) {
+      throw new ConfigError(`${section.label('senders')}: ${JSON.stringify(rule)} is not one of the allow rules`);
+    }
+    if (people.length === 0) throw new ConfigError(`${section.label('senders')}: ${JSON.stringify(rule)} lists nobody`);
+    for (const person of people) if (person !== 'owner') requireJid(person, `${section.label('senders')}.${rule}`);
+  }
+  const onMessages = [...new Set(section.strings('on_messages', []))];
+  for (const rule of onMessages) {
+    if (!allow.some((candidate) => candidate.text === rule)) {
+      throw new ConfigError(`${section.label('on_messages')}: ${JSON.stringify(rule)} is not one of the allow rules`);
+    }
+    if (senders[rule] !== undefined) {
+      throw new ConfigError(`${section.label('on_messages')}: ${JSON.stringify(rule)} runs only for some people, so it cannot run on messages`);
+    }
   }
   const cli: CliConfig = {
-    allow: rules('allow'),
+    allow,
     deny: rules('deny'),
+    senders,
+    onMessages,
     scope,
-    timeoutSeconds: cliSection.integer('timeout_seconds', 60, 1, 600),
+    timeoutSeconds: section.integer('timeout_seconds', 60, 1, 600),
   };
-  cliSection.finish();
+  section.finish();
+  return cli;
+}
 
-  const hooks = root.tables('hooks').map((section, index): HookConfig => {
-    const where = `hooks[${index}]`;
+/** The [[hooks]] of a table: the root for the main agent, [agents.<id>] for the others. */
+function parseHooks(parent: Section): HookConfig[] {
+  const hooks = parent.tables('hooks').map((section): HookConfig => {
     const name = section.string('name').trim();
-    if (!HOOK_NAME.test(name)) throw new ConfigError(`${where}.name must be 1 to 64 letters, digits, "_" or "-", got ${JSON.stringify(name)}`);
+    if (!HOOK_NAME.test(name)) throw new ConfigError(`${section.label('name')} must be 1 to 64 letters, digits, "_" or "-", got ${JSON.stringify(name)}`);
     const pick = <T extends string>(key: string, allowed: readonly T[]): T[] => {
       const values = section.strings(key, []);
       if (values.length === 0) throw new ConfigError(`hook ${name}: ${key} must list at least one of ${allowed.join(', ')}`);
@@ -455,34 +644,114 @@ export function parseConfig(
     return hook;
   });
   if (new Set(hooks.map((hook) => hook.name)).size !== hooks.length) throw new ConfigError('Two hooks have the same name');
-  root.finish();
+  return hooks;
+}
 
-  const logDir = location.logDir ?? join(location.stateDir, 'logs');
+/**
+ * One table of [agents]: another agent in the same process, with its own name, home chat,
+ * instructions, chats, model, [cli], tools and [[hooks]]. What it does not set comes from the
+ * main agent, except what would widen what it can do: it runs no command and uses no skill or
+ * MCP server unless its table lists them.
+ */
+function parseExtraAgent(id: string, section: Section, main: Config): Config {
+  if (!AGENT_ID_PATTERN.test(id)) {
+    throw new ConfigError(
+      `[${section.path}]: an agent's key must be 1 to 32 lowercase letters, digits, "_" or "-", starting with a letter or digit`,
+    );
+  }
+  const agent = parseAgent(section, {
+    language: main.agent.language,
+    timezone: main.agent.timezone,
+    settingsTools: main.agent.settingsTools,
+    workingReaction: main.agent.workingReaction,
+    doneReaction: main.agent.doneReaction,
+    // Deleted messages reach the main agent only, whatever the chat.
+    streamDeleted: false,
+  });
+  if (agent.streamDeleted) throw new ConfigError(`${section.label('stream_deleted')}: only [agent] shows deleted messages`);
+  const model = section.string('model', main.engine.model).trim();
+  const timeoutSeconds = section.integer('timeout_seconds', main.engine.timeoutSeconds, 10, 900);
+  if (model === '') throw new ConfigError(`${section.label('model')} must not be empty`);
+  const instructions = section.string('instructions', join('agents', `${id}.md`)).trim();
+  if (instructions === '') throw new ConfigError(`${section.label('instructions')} must not be empty`);
+  const toolAllow: ToolAllow = {
+    skills: [...new Set(section.strings('skills', []))],
+    mcpServers: [...new Set(section.strings('mcp_servers', []))],
+  };
+  const routingSection = section.section('routing');
+  if (routingSection.has('direct_messages')) {
+    throw new ConfigError(
+      `${routingSection.label('direct_messages')}: only [routing] takes it; list the chats of this agent in direct_allowlist`,
+    );
+  }
+  const routing = parseRouting(routingSection, {
+    debounceSeconds: main.routing.debounceSeconds,
+    maxMessageAgeMinutes: main.routing.maxMessageAgeMinutes,
+    main: false,
+  });
+  const cli = parseCli(section.section('cli'));
+  const hooks = parseHooks(section);
+  section.finish();
+  const agentDir = join(main.paths.stateDir, 'agents', id);
   return {
+    ...main,
     agent,
     routing,
-    engine,
-    wacli,
-    service,
-    push,
-    costs,
-    storage,
-    media,
+    engine: { ...main.engine, model, timeoutSeconds },
+    // Audio of chats nobody follows is transcribed for the main agent only.
+    media: { ...main.media, transcribe: 'none' },
     cli,
     hooks,
     paths: {
-      configFile: location.configFile,
-      instructionsFile: join(dirname(location.configFile), 'instructions.md'),
-      stateDir: location.stateDir,
-      healthFile: join(location.stateDir, 'health.json'),
-      database: join(location.stateDir, 'agentic-whatsapp.db'),
-      skillsDir: join(location.stateDir, 'skills'),
-      mediaDir: join(location.stateDir, 'media'),
-      logDir,
-      agentLog: join(logDir, 'agent.log'),
-      launchdLog: join(logDir, 'launchd.log'),
+      ...main.paths,
+      instructionsFile: isAbsolute(instructions) ? instructions : join(dirname(main.paths.configFile), instructions),
+      agentDir,
     },
+    agentId: id,
+    toolAllow,
+    agents: [],
   };
+}
+
+/**
+ * Every agent answers to its own name, and every chat belongs to one agent at most: its home
+ * chat, the chats it follows and those it replies in. A chat no agent of [agents] lists is the
+ * main agent's.
+ */
+function checkAgents(main: Config): void {
+  const agents = allAgents(main);
+  const names = new Map<string, Config>();
+  for (const agent of agents) {
+    const key = agent.agent.name.normalize('NFC').toLowerCase();
+    const other = names.get(key);
+    if (other !== undefined) {
+      throw new ConfigError(`${agentLabel(other)} and ${agentLabel(agent)} are both named ${agent.agent.name}; each agent needs its own name`);
+    }
+    names.set(key, agent);
+  }
+  const owners = new Map<string, Config>();
+  for (const agent of agents) {
+    for (const chat of ownedChats(agent)) {
+      const other = owners.get(chat);
+      if (other !== undefined && other !== agent) {
+        throw new ConfigError(
+          `The chat ${chat} is in both ${agentLabel(other)} and ${agentLabel(agent)}; a chat belongs to one agent only`,
+        );
+      }
+      owners.set(chat, agent);
+    }
+  }
+}
+
+/** The chats an agent's settings name: its home chat, the chats it follows and those it replies in. */
+export function ownedChats(config: Config, routing: RoutingConfig = config.routing): string[] {
+  const chats = [config.agent.homeChat, ...routing.groupAllowlist, ...routing.directAllowlist, ...routing.autoReplyChats];
+  return [...new Set(chats.filter((chat) => chat !== ''))];
+}
+
+/** "[agent] (Ane)" or "[agents.ananda] (Ananda)", for messages. */
+export function agentLabel(config: Config): string {
+  return `${config.agentId === '' ? '[agent]' : `[agents.${config.agentId}]`} (${config.agent.name})`;
 }
 
 function requireJid(value: string, setting: string): void {
@@ -499,8 +768,22 @@ class Section {
 
   constructor(
     private readonly table: Record<string, unknown>,
-    private readonly path: string,
+    readonly path: string,
   ) {}
+
+  /** True when the key is set; does not count as reading it. */
+  has(key: string): boolean {
+    return this.table[key] !== undefined;
+  }
+
+  /** Every key of this table as a table of its own, such as each [agents.<id>] of [agents]. */
+  subsections(): [string, Section][] {
+    return Object.keys(this.table).map((key) => {
+      const value = this.read(key);
+      if (!isRecord(value)) throw new ConfigError(`[${this.label(key)}] must be a table`);
+      return [key, new Section(value, this.label(key))];
+    });
+  }
 
   /** An array of tables, such as [[hooks]]; empty when absent. */
   tables(key: string): Section[] {
@@ -553,6 +836,21 @@ class Section {
     return value;
   }
 
+  /** A table of lists of strings, such as [cli] senders; empty when absent. */
+  stringLists(key: string): Record<string, string[]> {
+    const value = this.read(key);
+    if (value === undefined) return {};
+    if (!isRecord(value)) throw new ConfigError(`${this.label(key)} must be a table of lists of strings`);
+    const lists: Record<string, string[]> = {};
+    for (const [name, items] of Object.entries(value)) {
+      if (!Array.isArray(items) || !items.every((item) => typeof item === 'string')) {
+        throw new ConfigError(`${this.label(key)}.${name} must be a list of strings`);
+      }
+      lists[name] = [...new Set(items.map((item: string) => item.trim()).filter((item) => item !== ''))];
+    }
+    return lists;
+  }
+
   strings(key: string, fallback: string[]): string[] {
     const value = this.read(key);
     if (value === undefined) return fallback;
@@ -575,7 +873,7 @@ class Section {
     return this.table[key];
   }
 
-  private label(key: string): string {
+  label(key: string): string {
     return this.path === '' ? key : `${this.path}.${key}`;
   }
 }

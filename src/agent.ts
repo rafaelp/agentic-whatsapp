@@ -16,9 +16,10 @@ import { type Task, type TaskStore, taskResult } from './tasks.js';
 import { dayKey, formatLocalTime, localHour, previousDay } from './time.js';
 import type { LiveRouting } from './settings.js';
 import type { McpServer, ToolRegistry, ToolSet } from './tools.js';
-import type { Action, Batch, ChatMessage, Decision } from './types.js';
+import type { Action, Batch, ChatMessage, Decision, MessageKind } from './types.js';
 import { type CallContext, NO_USAGE, PERIOD_NAMES, type UsageLedger, addUsage, formatMoney } from './usage.js';
 import { errorMessage } from './util.js';
+import { REQUESTERS_ENV, RUN_ENV } from './command-rules.js';
 import type { WacliClient } from './wacli.js';
 import { chatKind, fromStoredMessage, fromWebhookPayload } from './whatsapp.js';
 
@@ -61,6 +62,11 @@ export interface AgentDeps {
   instructions: InstructionsStore;
   /** Pushover, for what [push] send picks; absent sends no push. */
   push?: Pusher;
+  /**
+   * The message prefixes of the other agents in this process, so what they send never reads as
+   * the owner's own message.
+   */
+  otherPrefixes?: readonly string[];
   log: Logger;
   dryRun?: boolean;
   now?: () => Date;
@@ -94,10 +100,39 @@ export class Agent {
     });
   }
 
-  /** Entry point for every webhook payload. */
+  /** Entry point for every webhook payload, when this is the only agent. */
   handleEvent(payload: unknown): void {
     const message = fromWebhookPayload(payload);
-    if (message === null) return;
+    if (message !== null) this.handleMessage(message);
+  }
+
+  /** The agent's name, as the owner mentions it: "@name". */
+  get name(): string {
+    return this.deps.config.agent.name;
+  }
+
+  /** '' for the main agent, the key of its table for an agent of [agents]. */
+  get id(): string {
+    return this.deps.config.agentId;
+  }
+
+  /**
+   * True when the settings name this chat: the home chat, a chat it follows or replies in. Read
+   * live, so a chat added from the home chat moves to this agent with the next message.
+   */
+  owns(chat: string): boolean {
+    if (chat === '') return false;
+    const routing = this.routing();
+    return (
+      chat === this.deps.config.agent.homeChat ||
+      routing.groupAllowlist.includes(chat) ||
+      routing.directAllowlist.includes(chat) ||
+      routing.autoReplyChats.includes(chat)
+    );
+  }
+
+  /** Handles one message from WhatsApp; with several agents, the Dispatcher picks the agent. */
+  handleMessage(message: ChatMessage): void {
     const { state, log } = this.deps;
     // A deletion for everyone arrives as an empty message with the ID of the one deleted.
     if (message.revoked) {
@@ -183,7 +218,7 @@ export class Agent {
   /** Shows the owner the command was received: the working reaction, removed once it is handled. */
   private react(message: ChatMessage): void {
     const emoji = this.deps.config.agent.workingReaction;
-    if (emoji === '' || this.deps.dryRun === true) return;
+    if (emoji === '' || this.deps.dryRun === true || !this.maySendIn(message.chat)) return;
     const added = this.deps.wacli.sendReaction(message.chat, message.id, message.sender, emoji).catch((error: unknown) => {
       this.deps.log.warn('could not react', { chat: message.chat, id: message.id, error: errorMessage(error) });
     });
@@ -261,9 +296,12 @@ export class Agent {
       log.info('hook skipped', { ...fields, reason: 'a call or cost limit was reached' });
       return false;
     }
-    const skill = this.deps.tools?.skills().find((candidate) => candidate.name === hook.skill && candidate.enabled);
+    const skill = this.deps.tools?.forBatch(true, config.toolAllow).skills.find((candidate) => candidate.name === hook.skill);
     if (skill === undefined) {
-      const reason = `the skill ${hook.skill} is not installed or is disabled`;
+      const reason =
+        config.toolAllow?.skills === undefined || config.toolAllow.skills.includes(hook.skill)
+          ? `the skill ${hook.skill} is not installed or is disabled`
+          : `the skill ${hook.skill} is not in this agent's skills`;
       log.warn('hook skipped', { ...fields, reason });
       await tell(`⚠️ Hook ${hook.name}: ${reason}.`);
       return false;
@@ -276,7 +314,8 @@ export class Agent {
       return false;
     }
     const name = basename(download.file);
-    const tools = [...(this.deps.cliServer === undefined ? [] : [this.deps.cliServer]), ...(this.deps.tools?.forBatch(home).mcp ?? [])];
+    const cliServer = this.cliServerFor(requestersOf([message]));
+    const tools = [...(cliServer === undefined ? [] : [cliServer]), ...(this.deps.tools?.forBatch(home, config.toolAllow).mcp ?? [])];
     let cost = 0;
     try {
       const answer = await hookRunner.runHook(
@@ -350,8 +389,10 @@ export class Agent {
     const context: ActionContext = {
       chat: batch.chat,
       chatName: batch.chatName,
-      replyAllowed: invoked || this.routing().autoReplyChats.includes(batch.chat),
-      ownerCommand: batch.messages.some((message) => message.kind === 'command' && !message.forwarded),
+      replyAllowed: (invoked || this.routing().autoReplyChats.includes(batch.chat)) && this.maySendIn(batch.chat),
+      ownerCommand: batch.messages.some((message) => message.kind === 'command' && message.fromMe && !message.forwarded),
+      memberCommand: batch.messages.some((message) => message.kind === 'command' && !message.fromMe && !message.forwarded),
+      requesters: requestersOf(batch.messages),
       messageIds: batch.messages.map((message) => message.id),
     };
     const batchId = state.startBatch(batch, invoked, now);
@@ -447,6 +488,7 @@ export class Agent {
     return {
       agentName: agent.name,
       homeChat: agent.homeChat,
+      homeCommands: agent.homeCommands,
       directMessages: routing.directMessages,
       directAllowlist: routing.directAllowlist,
       groupAllowlist: routing.groupAllowlist,
@@ -460,12 +502,20 @@ export class Agent {
    * settings server in the home chat, where nobody else writes.
    */
   private toolsFor(context: ActionContext): ToolSet | undefined {
-    const owned = this.deps.tools?.forBatch(context.ownerCommand);
-    if (!context.ownerCommand) return owned;
-    const { settingsServer, cliServer, config } = this.deps;
+    const command = context.ownerCommand || context.memberCommand === true;
+    const owned = this.deps.tools?.forBatch(command, this.deps.config.toolAllow);
+    const { settingsServer, config } = this.deps;
+    if (!command) {
+      // The messages of a followed chat: only the [cli] rules of on_messages, such as notes.
+      const notes = config.cli.onMessages.length > 0 ? this.cliServerFor([], true) : undefined;
+      if (notes === undefined) return owned;
+      return { mcp: [notes, ...(owned?.mcp ?? [])], skills: owned?.skills ?? [] };
+    }
+    const cliServer = this.cliServerFor(context.requesters ?? []);
     const home = config.agent.homeChat !== '' && context.chat === config.agent.homeChat;
     const builtIn = [
-      ...(settingsServer !== undefined && home ? [settingsServer] : []),
+      // The settings change what the agent reads and where it writes: the owner's alone.
+      ...(settingsServer !== undefined && home && context.ownerCommand ? [settingsServer] : []),
       ...(cliServer !== undefined && (home || config.cli.scope === 'commands') ? [cliServer] : []),
     ];
     if (builtIn.length === 0) return owned;
@@ -477,6 +527,26 @@ export class Agent {
    * calls this every minute and when it starts, so a report missed while it was off comes
    * when it is back, as long as that is still the next day.
    */
+  /**
+   * The CLI server for a run, told who asked for it: [cli] senders lets some rules run only for
+   * some people, and run_cli checks them. The model cannot change this, since agy starts the
+   * server from a config file the model cannot read or write.
+   */
+  private cliServerFor(requesters: readonly string[], onMessages = false): McpServer | undefined {
+    const { cliServer, config } = this.deps;
+    if (cliServer === undefined) return undefined;
+    const env = { ...cliServer.env, [REQUESTERS_ENV]: requesters.join(','), [RUN_ENV]: onMessages ? 'messages' : 'command' };
+    if (!onMessages) return { ...cliServer, env };
+    const rules = config.cli.onMessages.map((rule) => `"${rule}"`).join(', ');
+    return { ...cliServer, env, description: `command-line programs you may run on these messages: only ${rules}` };
+  }
+
+  /** False outside the home chat for an agent with send_outside_home = false. */
+  private maySendIn(chat: string): boolean {
+    const { agent } = this.deps.config;
+    return agent.sendOutsideHome || chat === agent.homeChat;
+  }
+
   reportDailyCost(): void {
     const { config, state, usage, log } = this.deps;
     const now = this.now();
@@ -567,7 +637,14 @@ export class Agent {
       const home = config.agent.homeChat;
       const chat = task.chat || home;
       const chatName = task.chat === '' ? '' : task.chatName || state.chatName(task.chat);
-      const context: ActionContext = { chat, chatName, replyAllowed: chat !== '', ownerCommand: true, messageIds: [] };
+      const context: ActionContext = {
+        chat,
+        chatName,
+        replyAllowed: chat !== '' && this.maySendIn(chat),
+        ownerCommand: true,
+        requesters: ['owner'],
+        messageIds: [],
+      };
       // The tools of a command typed in the home chat, wherever the task replies.
       const tools = this.toolsFor({ ...context, chat: home });
       const history = task.chat === '' || task.chat === home ? [] : await this.loadHistory({ chat: task.chat, chatName, messages: [] });
@@ -841,11 +918,11 @@ export class Agent {
 
   private isAgentOutgoing(message: ChatMessage): boolean {
     const { state, config } = this.deps;
-    const prefix = config.agent.messagePrefix.trim();
+    const prefixes = [config.agent.messagePrefix, ...(this.deps.otherPrefixes ?? [])].map((prefix) => prefix.trim());
     return (
       state.isAgentSent(message.id) ||
       state.isRecentOutgoing(message.chat, message.text) ||
-      (prefix !== '' && message.text.startsWith(prefix))
+      prefixes.some((prefix) => prefix !== '' && message.text.startsWith(prefix))
     );
   }
 
@@ -874,4 +951,13 @@ async function forEachLimited<T>(items: readonly T[], limit: number, fn: (item: 
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+/** Who gave the commands among these messages: "owner" for the owner, the JID of anyone else. */
+export function requestersOf(messages: readonly (ChatMessage & { kind?: MessageKind })[]): string[] {
+  const people = messages
+    .filter((message) => (message.kind === undefined || message.kind === 'command') && !message.forwarded)
+    .map((message) => (message.fromMe ? 'owner' : message.sender))
+    .filter((person) => person !== '');
+  return [...new Set(people)];
 }

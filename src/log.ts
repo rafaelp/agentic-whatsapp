@@ -47,6 +47,18 @@ export function createLogger(options: LoggerOptions = {}): Logger {
   return { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') };
 }
 
+/** A logger that adds these fields to every line, first, such as the agent of [agents] it is for. */
+export function withFields(log: Logger, extra: LogFields): Logger {
+  const at = (write: (message: string, fields?: LogFields) => void) => (message: string, fields?: LogFields) =>
+    write(message, { ...extra, ...fields });
+  return {
+    debug: at((message, fields) => log.debug(message, fields)),
+    info: at((message, fields) => log.info(message, fields)),
+    warn: at((message, fields) => log.warn(message, fields)),
+    error: at((message, fields) => log.error(message, fields)),
+  };
+}
+
 export const silentLogger: Logger = {
   debug() {},
   info() {},

@@ -3,12 +3,12 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import type { Config } from './config.js';
 import { Store } from './db.js';
-import { createLogger, type Logger } from './log.js';
+import { createLogger, type Logger, withFields } from './log.js';
 import { costSummary } from './report.js';
 import { openLedger } from './service.js';
 import { CHAT_JID, ConfigFile, GROUP_JID } from './settings.js';
 import { AgentState } from './state.js';
-import { MAX_PENDING_TASKS, MAX_TASK_LENGTH, type Task, TaskStore } from './tasks.js';
+import { MAX_PENDING_TASKS, MAX_TASK_LENGTH, type Task, TASK_REPEATS, type TaskRepeat, TaskStore } from './tasks.js';
 import { formatLocalTime, parseLocalTime, weekday } from './time.js';
 import { type McpServer, SETTINGS_SERVER } from './tools.js';
 import { asString, errorMessage, isRecord } from './util.js';
@@ -172,6 +172,7 @@ export function settingsTools(deps: SettingsToolsDeps): ToolDefinition[] {
     status: task.status === 'pending' ? undefined : task.status,
     result: task.result || undefined,
     error: task.status === 'cancelled' ? undefined : task.error || undefined,
+    repeat: task.repeat || undefined,
   });
   const label = (chat: ChatInfo | null, jid: string) => (chat === null || chat.name === '' ? jid : `"${chat.name}" (${jid})`);
   const known = async (jid: string, pattern: RegExp, what: string): Promise<ChatInfo> => {
@@ -380,6 +381,11 @@ export function settingsTools(deps: SettingsToolsDeps): ToolDefinition[] {
             type: 'string',
             description: 'The chat the task is about, from find_chats, such as the person to message. Leave it out for a task for the owner.',
           },
+          repeat: {
+            type: 'string',
+            enum: ['daily', 'weekly'],
+            description: 'For a task that comes back every day or every week at the same time, from "at" on. Leave it out for once.',
+          },
         },
         required: ['at', 'task'],
         additionalProperties: false,
@@ -401,6 +407,10 @@ export function settingsTools(deps: SettingsToolsDeps): ToolDefinition[] {
         const task = asString(args.task).trim();
         if (task === '') throw new ToolCallError('Say what to do in "task".');
         if (task.length > MAX_TASK_LENGTH) throw new ToolCallError(`"task" can have at most ${MAX_TASK_LENGTH} characters.`);
+        const repeat = asString(args.repeat).trim();
+        if (repeat !== '' && !TASK_REPEATS.includes(repeat as TaskRepeat)) {
+          throw new ToolCallError('"repeat" must be "daily" or "weekly", or left out.');
+        }
         const jid = asString(args.chat_id).trim();
         const chat = jid === '' ? undefined : await known(jid, CHAT_JID, 'chat');
         if (tasks.pending().length >= MAX_PENDING_TASKS) {
@@ -408,14 +418,16 @@ export function settingsTools(deps: SettingsToolsDeps): ToolDefinition[] {
         }
         const where = chat === undefined ? '' : `, about ${label(chat, jid)}`;
         if (dryRun) return `Dry run: would schedule the task for ${when(dueAt)}${where}. Nothing was scheduled.`;
-        const scheduled = tasks.schedule({ dueAt, task, chat: jid, chatName: chat?.name ?? '' }, current);
+        const scheduled = tasks.schedule({ dueAt, task, chat: jid, chatName: chat?.name ?? '', repeat: repeat as TaskRepeat }, current);
         log.info('task scheduled', {
           task: scheduled.id,
           due: formatLocalTime(dueAt, timezone),
           chat: jid || undefined,
           chatName: chat?.name || undefined,
+          repeat: repeat || undefined,
         });
-        return `Scheduled task ${scheduled.id} for ${when(dueAt)} (${timezone})${where}.`;
+        const every = repeat === '' ? '' : `, then ${repeat === 'daily' ? 'every day' : 'every week'} at that time until cancelled`;
+        return `Scheduled task ${scheduled.id} for ${when(dueAt)} (${timezone})${where}${every}.`;
       },
     },
     {
@@ -474,7 +486,13 @@ export function settingsServer(config: Config, options: { dryRun: boolean; cli?:
     name: SETTINGS_SERVER,
     transport: 'stdio',
     command: process.execPath,
-    args: [cli, 'settings-mcp', `--config=${config.paths.configFile}`, ...(options.dryRun ? ['--dry-run'] : [])],
+    args: [
+      cli,
+      'settings-mcp',
+      `--config=${config.paths.configFile}`,
+      ...(config.agentId === '' ? [] : [`--agent=${config.agentId}`]),
+      ...(options.dryRun ? ['--dry-run'] : []),
+    ],
     url: '',
     env: {},
     headers: {},
@@ -491,9 +509,13 @@ export function settingsServer(config: Config, options: { dryRun: boolean; cli?:
 export async function serveSettings(config: Config, options: { dryRun: boolean; version: string; chats: ChatDirectory }): Promise<void> {
   const { paths } = config;
   const store = Store.open(paths.database);
-  const tasks = new TaskStore(new AgentState(store, { saveText: config.storage.saveText }), { saveText: config.storage.saveText });
+  const tasks = new TaskStore(new AgentState(store, { saveText: config.storage.saveText }), {
+    saveText: config.storage.saveText,
+    agent: config.agentId,
+  });
   // The agent rotates its log; this process only appends to it.
-  const log = createLogger({ stderr: false, file: { path: paths.agentLog, maxBytes: Number.POSITIVE_INFINITY, keep: 1 } });
+  const file = createLogger({ stderr: false, file: { path: paths.agentLog, maxBytes: Number.POSITIVE_INFINITY, keep: 1 } });
+  const log = config.agentId === '' ? file : withFields(file, { agent: config.agent.name });
   const costs = async (days: number) => {
     const opened = openLedger(config);
     try {
@@ -502,14 +524,15 @@ export async function serveSettings(config: Config, options: { dryRun: boolean; 
       opened?.store.close();
     }
   };
-  const file = new ConfigFile(
+  const configFile = new ConfigFile(
     { configFile: paths.configFile, stateDir: paths.stateDir, logDir: paths.logDir },
     join(paths.stateDir, 'config-history'),
+    config.agentId,
   );
   try {
     await serveMcp(
       { name: SETTINGS_SERVER, version: options.version },
-      settingsTools({ config: file, chats: options.chats, costs, tasks, timezone: config.agent.timezone, log, dryRun: options.dryRun }),
+      settingsTools({ config: configFile, chats: options.chats, costs, tasks, timezone: config.agent.timezone, log, dryRun: options.dryRun }),
       { input: process.stdin, write: (line) => process.stdout.write(line) },
     );
   } finally {

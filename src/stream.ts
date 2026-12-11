@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import type { Config } from './config.js';
+import { type Config, homeChatAgent } from './config.js';
 import { Store } from './db.js';
 import { oneLine, type Painter, painter, sleep, type TextLookup } from './logs.js';
 import { AgentState, type DailyCost, type Highlight, type StoredText } from './state.js';
@@ -74,7 +74,8 @@ export class HighlightRenderer {
   }
 
   private chatLabel(highlight: Highlight, messages: readonly StoredText[]): string {
-    if (highlight.chat === this.config.agent.homeChat) return `${this.config.agent.name} chat`;
+    const home = homeChatAgent(this.config, highlight.chat);
+    if (home !== undefined) return `${home.agent.name} chat`;
     if (highlight.chatName !== '') return highlight.chatName;
     // A one-to-one chat often comes without a name; the contact's own name is the next best.
     const contact = chatKind(highlight.chat) === 'direct' ? messages.find((message) => !message.fromMe)?.senderName : undefined;

@@ -65,9 +65,9 @@ const SKILLS_ADD_FLAGS = { withValue: new Set(['--scope']), booleans: new Set(['
  * Takes `--config <file>` out of the arguments of `mcp` and `skills`. In `add`, only the
  * flags before the name count: what follows is the server's own command line.
  */
-export function splitConfigOption(command: 'mcp' | 'skills', args: readonly string[]): { config?: string; args: string[] } {
+export function splitConfigOption(command: 'mcp' | 'skills' | 'tasks', args: readonly string[]): { config?: string; args: string[] } {
   const [sub = '', ...rest] = args;
-  if (sub === 'add') {
+  if (sub === 'add' && command !== 'tasks') {
     const known = command === 'mcp' ? MCP_ADD_FLAGS : SKILLS_ADD_FLAGS;
     const { flags, positional } = splitFlags(rest, new Set([...known.withValue, '--config']), known.booleans);
     const kept = Object.entries(flags)

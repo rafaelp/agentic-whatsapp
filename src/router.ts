@@ -4,6 +4,8 @@ import { chatKind } from './whatsapp.js';
 export interface RoutingRules {
   agentName: string;
   homeChat: string;
+  /** "everyone": every message of the home chat is a command, not just the owner's. */
+  homeCommands?: 'owner' | 'everyone';
   directMessages: boolean;
   directAllowlist: readonly string[];
   groupAllowlist: readonly string[];
@@ -36,6 +38,7 @@ export function mentionsAgent(text: string, agentName: string): boolean {
  *
  * - your own message mentioning the agent, in any chat: command
  * - your own message in the home chat: command
+ * - anyone's message in the home chat, with home_commands = "everyone": command
  * - a direct conversation: message, when direct_messages is on or the chat is in direct_allowlist
  * - a group: message, only when its JID is in the allowlist
  * - anything else: skipped
@@ -63,6 +66,9 @@ export function routeMessage(message: ChatMessage, rules: RoutingRules, context:
     return skip('own message without a mention');
   }
 
+  if (rules.homeCommands === 'everyone' && rules.homeChat !== '' && message.chat === rules.homeChat) {
+    return { process: true, kind: 'command' };
+  }
   if (kind === 'group') {
     return rules.groupAllowlist.includes(message.chat)
       ? { process: true, kind: 'message' }

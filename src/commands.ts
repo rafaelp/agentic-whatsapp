@@ -1,10 +1,10 @@
 import { mkdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkCommand, type CommandRule, programName } from './command-rules.js';
+import { checkCommand, type CommandRule, programName, REQUESTERS_ENV, RUN_ENV, sendersAllow } from './command-rules.js';
 import type { CliConfig, Config } from './config.js';
 import { Store } from './db.js';
-import { createLogger, type Logger } from './log.js';
+import { createLogger, type Logger, withFields } from './log.js';
 import { runProcess } from './process.js';
 import { resolveExecutable } from './service.js';
 import { serveMcp, ToolCallError, type ToolDefinition } from './settings-mcp.js';
@@ -30,6 +30,10 @@ export interface CommandRunnerDeps {
   record: (record: CommandRecord) => void;
   log: Logger;
   dryRun: boolean;
+  /** Who asked for this run, for [cli] senders: "owner" and JIDs. */
+  requesters?: readonly string[];
+  /** A run on the messages of a followed chat, not a command: only [cli] on_messages may run. */
+  onMessages?: boolean;
   /** Runs the resolved program; replaced in tests. */
   exec?: (file: string, args: readonly string[], options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv }) => Promise<CommandResult>;
   /** Finds a program by name; replaced in tests. */
@@ -55,6 +59,15 @@ export class CommandRunner {
       throw new ToolCallError(`Not allowed: ${check.reason}. Tell the owner instead of trying another way.`);
     }
     const { rule } = check;
+    const notFor =
+      this.deps.onMessages === true && !cli.onMessages.includes(rule.text)
+        ? `"${rule.text}" runs only for commands, and this is not one`
+        : sendersAllow(rule, cli.senders, this.deps.requesters ?? []);
+    if (notFor !== undefined) {
+      this.deps.record({ program, rule: rule.text, command, status: 'refused', durationMs: 0, error: notFor });
+      log.warn('command refused', { program, rule: rule.text, reason: notFor });
+      throw new ToolCallError(`Not allowed: ${notFor}. Tell whoever asked that they cannot ask for this.`);
+    }
     if (this.deps.dryRun) {
       this.deps.record({ program, rule: rule.text, command, status: 'dry_run', durationMs: 0 });
       log.info('dry run: would run a command', { program, rule: rule.text });
@@ -227,7 +240,13 @@ export function cliServer(config: Config, options: { dryRun: boolean; cli?: stri
     name: CLI_SERVER,
     transport: 'stdio',
     command: process.execPath,
-    args: [cli, 'cli-mcp', `--config=${config.paths.configFile}`, ...(options.dryRun ? ['--dry-run'] : [])],
+    args: [
+      cli,
+      'cli-mcp',
+      `--config=${config.paths.configFile}`,
+      ...(config.agentId === '' ? [] : [`--agent=${config.agentId}`]),
+      ...(options.dryRun ? ['--dry-run'] : []),
+    ],
     url: '',
     env: {},
     headers: {},
@@ -246,9 +265,13 @@ export async function serveCli(config: Config, options: { dryRun: boolean; versi
   const store = Store.open(paths.database);
   const state = new AgentState(store, { saveText: config.storage.saveText });
   // The agent rotates its log; this process only appends to it.
-  const log = createLogger({ stderr: false, file: { path: paths.agentLog, maxBytes: Number.POSITIVE_INFINITY, keep: 1 } });
+  const file = createLogger({ stderr: false, file: { path: paths.agentLog, maxBytes: Number.POSITIVE_INFINITY, keep: 1 } });
+  const log = config.agentId === '' ? file : withFields(file, { agent: config.agent.name });
   const runner = new CommandRunner({
     cli: config.cli,
+    // Set by the agent for each run, in the MCP config agy starts this server from.
+    requesters: (process.env[REQUESTERS_ENV] ?? '').split(',').filter((person) => person !== ''),
+    onMessages: process.env[RUN_ENV] === 'messages',
     cwd: join(paths.stateDir, 'cli'),
     record: (record) => state.recordCommand(record),
     log,

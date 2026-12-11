@@ -13,6 +13,13 @@ export interface ActionContext {
   replyAllowed: boolean;
   /** The batch has a command the owner typed (not forwarded), so instructions may change. */
   ownerCommand: boolean;
+  /**
+   * The batch has a command someone else typed in the home chat (home_commands = "everyone"):
+   * it may use the tools of a command, but not change the settings or the instructions.
+   */
+  memberCommand?: boolean;
+  /** Who gave the batch's commands: "owner" and the JIDs of the others, for [cli] senders. */
+  requesters?: readonly string[];
   /** IDs of the batch's new messages, the only ones a highlight may point at. */
   messageIds: readonly string[];
 }

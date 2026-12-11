@@ -208,6 +208,15 @@ const MIGRATIONS = [
   );
   CREATE INDEX tasks_due ON tasks (status, due_at);
   `,
+  `
+  -- The agent a task belongs to and a model call was made for: '' for the main agent, set by
+  -- [agent], or the key of an agent of [agents].
+  ALTER TABLE tasks ADD COLUMN agent TEXT NOT NULL DEFAULT '';
+  ALTER TABLE calls ADD COLUMN agent TEXT NOT NULL DEFAULT '';
+  -- A task that comes back: '' for once, 'daily' or 'weekly'. Each time it finishes, the next one
+  -- is scheduled.
+  ALTER TABLE tasks ADD COLUMN repeat TEXT NOT NULL DEFAULT '';
+  `,
 ];
 
 /**

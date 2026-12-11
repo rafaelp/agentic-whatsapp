@@ -1,6 +1,7 @@
 import { cp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import type { ToolAllow } from './config.js';
 import { json, type Row, type Store, text } from './db.js';
 import { isNotFound } from './util.js';
 
@@ -139,11 +140,15 @@ export class ToolRegistry {
   ) {}
 
   /** The enabled skills and servers a batch may use, by scope. */
-  forBatch(ownerCommand: boolean): ToolSet {
+  forBatch(ownerCommand: boolean, only?: ToolAllow): ToolSet {
     const allowed = (scope: ToolScope) => scope === 'all' || ownerCommand;
+    // An agent of [agents] uses only the skills and servers it lists.
+    const listed = (names: readonly string[] | undefined, name: string) => names === undefined || names.includes(name);
     return {
-      mcp: this.servers().filter((server) => server.enabled && server.tools.length > 0 && allowed(server.scope)),
-      skills: this.skills().filter((skill) => skill.enabled && allowed(skill.scope)),
+      mcp: this.servers().filter(
+        (server) => server.enabled && server.tools.length > 0 && allowed(server.scope) && listed(only?.mcpServers, server.name),
+      ),
+      skills: this.skills().filter((skill) => skill.enabled && allowed(skill.scope) && listed(only?.skills, skill.name)),
     };
   }
 

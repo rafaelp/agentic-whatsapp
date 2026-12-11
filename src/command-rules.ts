@@ -37,6 +37,29 @@ export function ruleMatches(rule: CommandRule, command: readonly string[]): bool
  * Checks a command against the rules: a deny rule always wins, otherwise an allow rule must
  * match. The most specific matching allow rule is the one returned.
  */
+/** The environment variable that tells the CLI server who asked for a run: "owner" and JIDs, by commas. */
+export const REQUESTERS_ENV = 'AGENTIC_WHATSAPP_REQUESTERS';
+/**
+ * The environment variable that tells the CLI server what the run is for: "messages" for the
+ * messages of a followed chat, when only the rules of [cli] on_messages may run; anything else
+ * for a command.
+ */
+export const RUN_ENV = 'AGENTIC_WHATSAPP_RUN';
+
+/**
+ * Whether these people may run a command of this rule, by [cli] senders: a rule it does not
+ * list runs for anyone who may give commands; a listed one only when every person who asked
+ * is listed.
+ */
+export function sendersAllow(rule: CommandRule, senders: Readonly<Record<string, readonly string[]>>, requesters: readonly string[]): string | undefined {
+  const allowed = senders[rule.text];
+  if (allowed === undefined) return undefined;
+  if (requesters.length === 0) return `"${rule.text}" runs only for some people, and nobody asked for it`;
+  const others = requesters.filter((person) => !allowed.includes(person));
+  if (others.length === 0) return undefined;
+  return `"${rule.text}" runs only for some people, and ${others.join(', ')} ${others.length === 1 ? 'is' : 'are'} not one of them`;
+}
+
 export function checkCommand(command: readonly string[], allow: readonly CommandRule[], deny: readonly CommandRule[]): CommandCheck {
   if (command.length === 0 || command[0] === '') return { allowed: false, reason: 'the command is empty' };
   const denied = deny.find((rule) => ruleMatches(rule, command));

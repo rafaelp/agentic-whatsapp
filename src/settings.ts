@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse } from 'smol-toml';
-import { type Config, ConfigError, parseConfig, type RoutingConfig } from './config.js';
+import { agentConfig, type Config, ConfigError, parseConfig, type RoutingConfig } from './config.js';
 import type { Logger } from './log.js';
 import { errorMessage, writeFileAtomic } from './util.js';
 
@@ -31,19 +31,29 @@ export interface ConfigLocation {
 /**
  * The config file, edited key by key so the rest of it, comments included, stays as the
  * owner wrote it. Every change keeps the previous version in `historyDir`.
+ *
+ * `agentId` picks the agent whose settings it reads and changes: '' for the main agent, whose
+ * [routing] it edits, or the key of an agent of [agents], whose [agents.<id>.routing] it edits.
  */
 export class ConfigFile {
   constructor(
     private readonly location: ConfigLocation,
     private readonly historyDir: string,
+    private readonly agentId = '',
   ) {}
 
   get file(): string {
     return this.location.configFile;
   }
 
+  /** The config of this agent. */
   async read(): Promise<Config> {
-    return configFromText(await readFile(this.file, 'utf8'), this.location);
+    return agentConfig(configFromText(await readFile(this.file, 'utf8'), this.location), this.agentId);
+  }
+
+  /** The table of this agent's routing: [routing], or [agents.<id>.routing]. */
+  private get routingTable(): string {
+    return this.agentId === '' ? 'routing' : `agents.${this.agentId}.routing`;
   }
 
   /**
@@ -52,20 +62,24 @@ export class ConfigFile {
    * else, is refused and nothing is written.
    */
   async updateRouting(update: RoutingUpdate): Promise<Config> {
+    if (update.directMessages !== undefined && this.agentId !== '') {
+      throw new ConfigError('Only the main agent reads every one-to-one chat; add the chats one by one instead');
+    }
     const previous = await readFile(this.file, 'utf8');
+    const table = this.routingTable;
     let text = previous;
-    if (update.directMessages !== undefined) text = setTomlKey(text, 'routing', 'direct_messages', String(update.directMessages));
-    if (update.directAllowlist !== undefined) text = setTomlKey(text, 'routing', 'direct_allowlist', tomlList(update.directAllowlist));
-    if (update.groupAllowlist !== undefined) text = setTomlKey(text, 'routing', 'group_allowlist', tomlList(update.groupAllowlist));
-    if (update.autoReplyChats !== undefined) text = setTomlKey(text, 'routing', 'auto_reply_chats', tomlList(update.autoReplyChats));
-    const config = configFromText(text, this.location);
+    if (update.directMessages !== undefined) text = setTomlKey(text, table, 'direct_messages', String(update.directMessages));
+    if (update.directAllowlist !== undefined) text = setTomlKey(text, table, 'direct_allowlist', tomlList(update.directAllowlist));
+    if (update.groupAllowlist !== undefined) text = setTomlKey(text, table, 'group_allowlist', tomlList(update.groupAllowlist));
+    if (update.autoReplyChats !== undefined) text = setTomlKey(text, table, 'auto_reply_chats', tomlList(update.autoReplyChats));
+    const config = agentConfig(configFromText(text, this.location), this.agentId);
     const { routing } = config;
     const applied =
       (update.directMessages === undefined || routing.directMessages === update.directMessages) &&
       (update.directAllowlist === undefined || sameList(routing.directAllowlist, update.directAllowlist)) &&
       (update.groupAllowlist === undefined || sameList(routing.groupAllowlist, update.groupAllowlist)) &&
       (update.autoReplyChats === undefined || sameList(routing.autoReplyChats, update.autoReplyChats));
-    if (!applied) throw new ConfigError(`Could not change [routing] in ${this.file}; edit it by hand`);
+    if (!applied) throw new ConfigError(`Could not change [${table}] in ${this.file}; edit it by hand`);
     await this.replace(previous, text);
     return config;
   }
@@ -180,9 +194,10 @@ function valueEnd(lines: readonly string[], first: number): number {
 }
 
 /**
- * The [routing] settings, read again whenever the config file changes, so a change made from
- * the home chat, or by hand, applies to the next message without a restart. A file that
- * does not parse keeps the settings it had, with a warning.
+ * The [routing] settings of one agent, read again whenever the config file changes, so a change
+ * made from the home chat, or by hand, applies to the next message without a restart. A file
+ * that does not parse keeps the settings it had, with a warning. An agent of [agents] that is
+ * no longer in the file keeps its settings too, until the restart that drops it.
  */
 export class LiveRouting {
   private stamp: string;
@@ -191,6 +206,7 @@ export class LiveRouting {
     private readonly location: ConfigLocation,
     private routing: RoutingConfig,
     private readonly log: Logger,
+    private readonly agentId = '',
   ) {
     this.stamp = fileStamp(location.configFile);
   }
@@ -200,7 +216,7 @@ export class LiveRouting {
     if (stamp === this.stamp) return this.routing;
     this.stamp = stamp;
     try {
-      const next = configFromText(readFileSync(this.location.configFile, 'utf8'), this.location).routing;
+      const next = agentConfig(configFromText(readFileSync(this.location.configFile, 'utf8'), this.location), this.agentId).routing;
       const change = routingChange(this.routing, next);
       this.routing = next;
       if (Object.keys(change).length > 0) this.log.info('settings changed', change);

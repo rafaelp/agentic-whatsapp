@@ -147,6 +147,8 @@ export class UsageLedger {
     readonly costs: CostsConfig,
     private readonly timeZone: string,
     private readonly saveText = true,
+    /** The agent the calls are made for: '' for the main agent, or its key in [agents]. */
+    private readonly agent = '',
   ) {}
 
   get prices(): ResolvedPrices {
@@ -161,8 +163,8 @@ export class UsageLedger {
     this.store.run(
       `INSERT INTO calls (batch_id, chat, chat_name, started_at, day, week, month, duration_ms, engine, model, attempt,
         status, error, input_tokens, output_tokens, thinking_tokens, cached_tokens, cost, currency, tools, conversation_id,
-        prompt, response, purpose)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        prompt, response, purpose, agent)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       context.batchId,
       context.chat,
       context.chatName,
@@ -187,6 +189,7 @@ export class UsageLedger {
       this.saveText ? context.prompt : undefined,
       this.saveText ? attempt.response : undefined,
       context.purpose ?? 'decision',
+      this.agent,
     );
     return cost;
   }
@@ -232,9 +235,12 @@ export class UsageLedger {
     );
   }
 
-  /** Totals per day, chat, model or purpose, for calls made on `since` (YYYY-MM-DD) or later. */
-  breakdown(by: 'day' | 'chat' | 'model' | 'purpose', since: string): Group[] {
-    const key = by === 'day' ? 'day' : by === 'chat' ? 'chat' : by === 'model' ? 'model' : 'purpose';
+  /**
+   * Totals per day, chat, model, purpose or agent, for calls made on `since` (YYYY-MM-DD) or
+   * later. Limits and totals count the calls of every agent: they share the budget.
+   */
+  breakdown(by: 'day' | 'chat' | 'model' | 'purpose' | 'agent', since: string): Group[] {
+    const key = by === 'day' ? 'day' : by === 'chat' ? 'chat' : by === 'model' ? 'model' : by === 'agent' ? 'agent' : 'purpose';
     const label = by === 'chat' ? `max(chat_name)` : key;
     const order = by === 'day' ? 'key' : 'cost DESC, key';
     return this.store

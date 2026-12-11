@@ -20,7 +20,7 @@ describe('parseConfig', () => {
     const config = parseConfig({ agent: { name: 'Ane' } }, location);
     expect(config.agent).toMatchObject({ name: 'Ane', language: 'en', homeChat: '', messagePrefix: '🤖 Ane: ', settingsTools: true });
     expect(parseConfig({ agent: { name: 'Ane', settings_tools: false } }, location).agent.settingsTools).toBe(false);
-    expect(config.cli).toEqual({ allow: [], deny: [], scope: 'commands', timeoutSeconds: 60 });
+    expect(config.cli).toEqual({ allow: [], deny: [], senders: {}, onMessages: [], scope: 'commands', timeoutSeconds: 60 });
     expect(config.agent.workingReaction).toBe('✨');
     expect(config.agent.streamDeleted).toBe(true);
     expect(config.media.transcribe).toBe('none');
@@ -175,6 +175,8 @@ describe('parseConfig', () => {
         { text: '/opt/bin/notes', program: '/opt/bin/notes', args: [] },
       ],
       deny: [{ text: 'joplin rmnote', program: 'joplin', args: ['rmnote'] }],
+      senders: {},
+      onMessages: [],
       scope: 'home',
       timeoutSeconds: 5,
     });

@@ -611,9 +611,22 @@ then shows what it did:
 
 | Tool | What it does |
 | --- | --- |
-| `schedule_task` | Schedules a task for a local time in `agent.timezone`, up to a year ahead, with the chat it is about, or none for a task for you |
+| `schedule_task` | Schedules a task for a local time in `agent.timezone`, up to a year ahead, with the chat it is about, or none for a task for you. With `repeat` (`daily` or `weekly`) it comes back at the same time until cancelled, as in "every day at 23:30 publish the day's notes" |
 | `list_tasks` | The tasks still to run, and the last ten that ran, failed, were missed or were cancelled |
 | `cancel_task` | Cancels a task that has not run yet, as in "cancel the message to Carol" |
+
+Scripts and other programs can schedule tasks too, to tell the agent something when it happens,
+such as a deploy that finished:
+
+```bash
+agentic-whatsapp tasks add --agent ananda "Tell the home chat the site is live at https://example.org"
+agentic-whatsapp tasks add --at "2026-12-24 09:00" --repeat weekly "Remind me of the weekly review"
+agentic-whatsapp tasks list [--agent ananda]
+agentic-whatsapp tasks cancel <id>
+```
+
+A task added this way runs like one you asked for, as a command of yours, so only programs you
+trust should add them.
 
 - **Only from the home chat.** The task tools are part of [Ane's own settings](#its-own-settings),
   offered only for a command you typed in the home chat. When a task runs, it gets the tools of such
@@ -750,6 +763,81 @@ history.
 - Turn either off with `media.images = false` or `media.audio = false`. Reading media needs
   `engine.kind = "antigravity"`; with Gemini CLI the model gets only the type and the caption.
 
+## More than one agent
+
+One WhatsApp account can have several agents, each with its own name, home chat, instructions
+and chats: Ane for everything else, say, and Ananda for one project and its groups. They run in
+the same service, on the same wacli sync, database and budget. Add a table under `[agents]` for
+each one besides the main agent of `[agent]`:
+
+```toml
+[agents.ananda]
+name = "Ananda"
+home_chat = "120363000000000005@g.us"   # a group with only you, like Ane's
+message_prefix = "*@ananda*\n"
+# model = "gemini-3.8-flash-low"        # the main agent's model unless set
+# instructions = "agents/ananda.md"     # next to config.toml; the default
+# skills = ["save-to-notes"]            # none unless listed
+# mcp_servers = ["todoist"]             # none unless listed
+
+[agents.ananda.routing]
+group_allowlist = ["120363000000000004@g.us"]   # the project's groups
+# direct_allowlist = []
+# auto_reply_chats = []
+
+[agents.ananda.cli]                     # no command unless listed
+# allow = ["git log"]
+
+# [[agents.ananda.hooks]]               # media hooks of its own chats
+```
+
+Every message goes to exactly one agent:
+
+- Your own message mentioning an agent (`@ananda`) goes to that agent, in any chat. Mentioning
+  several, it goes to the one whose chat it is, or else to the first one mentioned. Mentions
+  inside a message you forward do not count.
+- Any other message goes to the agent whose chat it is: its home chat, or a chat in its
+  `routing` lists.
+- Everything else goes to the main agent, including every one-to-one chat when
+  `routing.direct_messages` is on, and the messages people delete.
+
+A chat belongs to one agent only: the config is refused if two agents list the same chat, or
+have the same name. When Ananda starts following a group from her home chat, the group must not
+be one of Ane's.
+
+What an agent of `[agents]` does not set comes from the main agent: language, time zone,
+reactions, engine, debounce and maximum age. What would widen what it can do does not: it runs no
+command, and uses no skill or MCP server, unless its table lists them. It keeps its own
+instructions (`agents/<id>.md` next to `config.toml`, which it edits like Ane edits hers),
+scheduled tasks, settings tools and log lines, which start with its name. Only the main agent
+transcribes audio of chats nobody follows, shows deleted messages and posts the daily cost.
+
+An agent of `[agents]` also takes `timeout_seconds` (up to 900), for tools that take long, and
+the keys `home_commands` and `send_outside_home`, which `[agent]` takes too. An agent several people
+talk to in its home group, and that never writes anywhere else, looks like this:
+
+```toml
+[agents.ananda]
+name = "Ananda"
+home_chat = "120363000000000005@g.us"
+home_commands = "everyone"     # everyone in the group can ask
+send_outside_home = false      # reads the project's groups, writes only in its own
+timeout_seconds = 600
+
+[agents.ananda.cli]
+allow = ["project-repo save", "project-repo site"]
+timeout_seconds = 540
+senders = { "project-repo site" = ["owner", "5521900000002@s.whatsapp.net"] }
+```
+
+Skills and MCP servers are installed once for every agent. The main agent uses every enabled one
+unless `[agent]` lists its own in `skills` and `mcp_servers`, which keeps another agent's skills
+out of its prompt.
+
+The limits of `[engine]` and `[costs]` count the calls of every agent together.
+`agentic-whatsapp costs --by agent` shows what each one spent, and `agentic-whatsapp check` lists
+the agents.
+
 ## Configuration
 
 Settings live in `~/.config/agentic-whatsapp/config.toml`. Unknown settings are rejected, so a typo
@@ -766,7 +854,13 @@ never passes silently. Changes to `[routing]` apply from the next message; the o
 | `agent.stream_deleted` | `true` | Show in `agentic-whatsapp stream` the messages other people delete for everyone, with what they said. Nothing goes to the model. |
 | `agent.working_reaction` | `✨` | Reaction put on each command you send while Ane works on it, and taken off once it is done. `""` turns it off. |
 | `agent.done_reaction` | `✅` | Reaction that replaces the working one once a command was handled. A command that failed gets none. `""` only takes the working reaction off. |
+| `agent.skills`, `agent.mcp_servers` | every enabled one | The skills and MCP servers the main agent uses, when other agents have their own. See [More than one agent](#more-than-one-agent). |
+| `agent.home_commands` | `owner` | `everyone` makes the messages of every person in the home chat commands, for an agent several people talk to, such as a project's secretary. They get the tools of a command, but never the settings tools nor a change of instructions. The home chat must be a group. |
+| `agent.send_outside_home` | `true` | `false`: the agent sends nothing outside its home chat, not even a reaction. It still reads the chats it follows; replies elsewhere become suggestions in the home chat. |
+| `cli.on_messages` | `[]` | Allow rules the agent may also run on the messages of the chats it follows, not only on commands, such as appending to a log of what was said. Keep them narrow: other people's messages can steer them. |
+| `cli.senders` | `{}` | Allow rules that run only for some people: `{ "repo site" = ["owner", "5521…@s.whatsapp.net"] }`. With `home_commands = "everyone"`, a command of such a rule runs only when everyone who asked in the batch is listed. |
 | `agent.settings_tools` | `true` | Let Ane change `[routing]` when you ask in the home chat. See [Its own settings](#its-own-settings). |
+| `agents.<id>.*` | none | Another agent, with its own name, home chat, instructions, chats, model, `[cli]`, skills, MCP servers and hooks. See [More than one agent](#more-than-one-agent). |
 | `routing.direct_allowlist` | `[]` | One-to-one chats (`…@s.whatsapp.net` or `…@lid`) whose messages are sent to the model. |
 | `routing.direct_messages` | `false` | Send every one-to-one conversation to the model, listed or not. |
 | `routing.group_allowlist` | `[]` | Group IDs (`…@g.us`) whose messages are sent to the model. Names are not accepted, because anyone in a group can rename it. |

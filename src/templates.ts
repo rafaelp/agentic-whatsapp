@@ -175,6 +175,22 @@ timeout_seconds = 60
 # mime = ["application/pdf"]
 # chats = ["home"]
 # skill = "save-to-notes"
+
+# More agents on this account, each with its own name, home chat, instructions and chats,
+# such as one for a project. A chat belongs to one agent: your message mentioning an agent
+# goes to it, any other to the agent whose chat it is, the rest to the agent above. An agent
+# here takes the settings above it does not set, but runs no command and uses no skill or MCP
+# server unless its table lists them. See README.md, "More than one agent".
+# [agents.ananda]
+# name = "Ananda"
+# home_chat = "120363000000000000@g.us"
+# message_prefix = "*@ananda*\\n"
+# instructions = "agents/ananda.md"
+# skills = []
+# mcp_servers = []
+#
+# [agents.ananda.routing]
+# group_allowlist = []
 `;
 }
 

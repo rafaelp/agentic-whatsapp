@@ -1,5 +1,5 @@
 import { open, stat } from 'node:fs/promises';
-import type { Config } from './config.js';
+import { type Config, homeChatAgent } from './config.js';
 import { type LogEntry, type LogFields, parseLogLine } from './log.js';
 import { formatClock } from './time.js';
 import { formatMoney, formatTokens } from './usage.js';
@@ -309,6 +309,9 @@ export class LogRenderer {
     }
 
     const time = formatClock(entry.time, this.config.agent.timezone);
+    // Lines of an agent of [agents] start with its name; the main agent's need none.
+    const agent = asString(entry.fields.agent);
+    if (agent !== '' && entry.message !== 'agent running') body = `${agent} · ${body}`;
     return `${paint.dim(time)}  ${color(truncate(body, this.width() - time.length - 2))}`;
   }
 
@@ -338,7 +341,8 @@ export class LogRenderer {
   }
 
   private chatLabel(chat: string): string {
-    if (chat !== '' && chat === this.config.agent.homeChat) return `${this.config.agent.name} chat`;
+    const home = homeChatAgent(this.config, chat);
+    if (home !== undefined) return `${home.agent.name} chat`;
     return this.names.get(chat) ?? (chat.split('@')[0] || 'unknown chat');
   }
 

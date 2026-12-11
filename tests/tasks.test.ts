@@ -27,6 +27,7 @@ describe('TaskStore', () => {
       status: 'pending',
       result: '',
       error: '',
+      repeat: '',
     });
     expect(tasks.pending().map((task) => task.id)).toEqual([reminder.id, message.id]);
     expect(tasks.due(NOW)).toEqual([]);
@@ -115,5 +116,37 @@ describe('taskResult', () => {
       ),
     ).toBe('→ Carol: Carol, precisa comprar suco!\n→ you: Mandei.\ninstructions updated');
     expect(taskResult([], 'Carol')).toBe('nothing to do');
+  });
+});
+
+describe('repeating tasks', () => {
+  it('schedules the next one when it finishes, at the same time, until cancelled', () => {
+    const { tasks } = setup(false);
+    const daily = tasks.schedule({ dueAt: DUE, task: 'Publicar a memória do dia', chat: '', chatName: '', repeat: 'daily' }, NOW);
+    expect(daily.repeat).toBe('daily');
+    tasks.start(daily.id, DUE);
+    tasks.finish(daily.id, { status: 'done', result: 'ok' }, DUE);
+    const [next] = tasks.pending();
+    expect(next).toMatchObject({ task: 'Publicar a memória do dia', repeat: 'daily', dueAt: new Date('2026-11-12T12:00:00Z') });
+
+    // Missed for days: the next one is the first still ahead.
+    tasks.start(next?.id ?? 0, NOW);
+    tasks.finish(next?.id ?? 0, { status: 'missed', error: 'off' }, new Date('2026-11-15T13:00:00Z'));
+    const [after] = tasks.pending();
+    expect(after?.dueAt).toEqual(new Date('2026-11-16T12:00:00Z'));
+
+    tasks.cancel(after?.id ?? 0, NOW);
+    expect(tasks.pending()).toEqual([]);
+  });
+
+  it('comes back weekly, and a one-off task does not', () => {
+    const { tasks } = setup();
+    const weekly = tasks.schedule({ dueAt: DUE, task: 'Resumo da semana', chat: '', chatName: '', repeat: 'weekly' }, NOW);
+    const once = tasks.schedule({ dueAt: DUE, task: 'Uma vez', chat: '', chatName: '' }, NOW);
+    for (const task of [weekly, once]) {
+      tasks.start(task.id, DUE);
+      tasks.finish(task.id, { status: 'failed', error: 'x' }, DUE);
+    }
+    expect(tasks.pending().map((task) => [task.task, task.dueAt.toISOString()])).toEqual([['Resumo da semana', '2026-11-18T12:00:00.000Z']]);
   });
 });

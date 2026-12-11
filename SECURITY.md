@@ -59,6 +59,8 @@ With Antigravity, the agent has one MCP server of its own, `agentic-whatsapp`, o
 - **Seen in the log.** The running agent reads `[routing]` again when the file changes and logs what changed (chat IDs only), and the call that used the tools lists them.
 - **Scheduled tasks, in the database.** Three tools write somewhere other than `[routing]`: `schedule_task` stores a task, its text, its time and the chat it is about, in the database, and `cancel_task` cancels one; `list_tasks` reads them. A task's chat must be a well-formed ID that the wacli archive knows, its time at most a year ahead, and at most 100 can wait at once. When a task is due, the running agent gives it to the model as a command the owner typed, in the chat it names: a `reply` goes to that chat, and the run gets the tools of a command typed in the home chat. A task that was running when the agent stopped is never run again, and one found more than 12 hours late is not run; the owner is told about both. Every task shows in the agent log and in `agentic-whatsapp stream` when it is scheduled, cancelled, done or failed.
 
+`agentic-whatsapp tasks add` schedules a task from the command line, and the task runs as a command the owner typed. Anything that can run programs as your user can already run the agent's tools, so this adds no access; but a script that puts text it got from someone else into a task hands that text the owner's powers. Write such tasks with fixed text.
+
 ### Command-line programs the owner allows
 
 `[cli]` lets the agent run command-line programs for the owner. It is empty by default, and it is the widest thing the agent can be given: an allowed program does whatever it does with your user's rights. It is built so that only what the owner listed can run, and only for the owner:
@@ -68,6 +70,26 @@ With Antigravity, the agent has one MCP server of its own, `agentic-whatsapp`, o
 - **Owner commands only.** `run_cli` is offered for a batch with a command the owner typed: in any chat with `scope = "commands"`, only in the home chat with `scope = "home"`. Batches made only of other people's messages, or of forwarded ones, never get it.
 - **Bounded runs.** The program runs in the agent's own `cli/` folder, with stdin closed and a time limit (`timeout_seconds`), and the model gets at most 8,000 characters of each output. With `--dry-run` nothing runs.
 - **An audit trail.** Every command, run or refused, is stored in the `commands` table with the rule that allowed it, its status and exit code. Its arguments are kept like other texts (`storage.save_text`, `retention_days`), and the agent log, which never holds message text, gets only the program and the rule.
+
+### More than one agent
+
+Each table of `[agents]` is another agent in the same service. Adding one never widens what an agent can do:
+
+- **One agent per message, one owner per chat.** Every message goes to exactly one agent, which records it and decides: the agent your own message mentions, else the one whose settings name the chat, else the main agent. Mentions count only in messages from your account that you did not forward, as for commands. The config is refused when two agents list the same chat or share a name, and the settings tools of one agent cannot add a chat another agent has, since the result is parsed with the same rules before it is written.
+- **Nothing by default.** An agent of `[agents]` runs no command, and uses no skill or MCP server, unless its own table lists them; it never takes the main agent's `[cli]` or tools. It cannot read every one-to-one chat (`direct_messages`): it reads only the chats it lists, plus your commands.
+- **Its own settings only.** Its settings server (`agentic-whatsapp settings-mcp --agent=<id>`) changes only `[agents.<id>.routing]`, in its home chat only, and its tasks and `run_cli` (`cli-mcp --agent=<id>`) are its own: one agent cannot list, run or cancel another's tasks.
+- **No agent obeys another.** What any agent sends comes back as a message from your account; every agent knows the others' prefixes and message IDs, so none takes it for your command.
+- **Shared limits.** The call and cost limits count every agent together, and the database and wacli sync are shared, as before.
+
+`agent.home_commands = "everyone"` widens who can give commands, so it is off by default and narrow:
+
+- **Only in the home chat, which must be a group.** Messages of other people there are commands, marked `member_command`, never `owner_command`; anywhere else other people's messages stay data, and a mention of the agent by someone else is not a command. Whoever can add people to that group decides who can give commands: keep it a group only the owner administers.
+- **Never the owner's powers.** Member commands never get the settings server, and `update_instructions` is dropped unless the owner typed the command. Instructions still win over what members ask.
+- **The tools of a command, which the owner chose.** Member commands get the agent's skills, MCP servers and `run_cli`. A `[cli]` rule listed in `cli.senders` runs only when every person who asked in the batch is listed (`owner` or a JID). The agent tells `run_cli` who asked through the server's environment, in the MCP config agy starts it from, which the model can neither read nor write; programs see it too, as `AGENTIC_WHATSAPP_REQUESTERS`.
+
+`cli.on_messages` lets some `[cli]` rules run on the messages of the chats the agent follows, not only on commands, so other people's messages can steer them. It is empty by default. On such a run, `run_cli` is offered alone with only those rules, and it refuses every other rule even if the model asks: the agent tells it the run is on messages through its environment (`AGENTIC_WHATSAPP_RUN`), as above. A rule listed in `cli.senders` cannot be one of them. List only commands whose worst misuse is harmless, such as appending a note to a log.
+
+`agent.send_outside_home = false` narrows where the agent writes: it sends nothing outside its home chat, not even a reaction, and no reply is allowed anywhere else, scheduled tasks included.
 
 ### Media hooks
 
