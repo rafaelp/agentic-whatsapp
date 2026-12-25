@@ -27,6 +27,8 @@ export interface Task {
   error: string;
   /** How often it comes back: once it finishes, the next one is scheduled. */
   repeat: TaskRepeat;
+  /** False: what it tells the owner never goes out as a push, such as a daily routine. */
+  push: boolean;
 }
 
 export interface NewTask {
@@ -35,6 +37,8 @@ export interface NewTask {
   chat: string;
   chatName: string;
   repeat?: TaskRepeat;
+  /** Default true. */
+  push?: boolean;
 }
 
 /** Tasks waiting at once, so a misunderstanding cannot fill the queue. */
@@ -65,7 +69,7 @@ export class TaskStore {
   schedule(input: NewTask, at: Date = new Date()): Task {
     return this.store.transaction(() => {
       const { id } = this.store.run(
-        'INSERT INTO tasks (created_at, due_at, task, chat, chat_name, agent, repeat) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO tasks (created_at, due_at, task, chat, chat_name, agent, repeat, push) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         at.toISOString(),
         input.dueAt.toISOString(),
         input.task,
@@ -73,6 +77,7 @@ export class TaskStore {
         input.chatName,
         this.agent,
         input.repeat ?? '',
+        input.push === false ? 0 : 1,
       );
       this.state.recordTaskEvent({ id, chat: input.chat, chatName: input.chatName }, 'scheduled', at);
       return this.get(id) as Task;
@@ -162,7 +167,8 @@ export class TaskStore {
       const step = REPEAT_MS[before.repeat];
       let dueAt = before.dueAt.getTime() + step;
       while (dueAt <= at.getTime()) dueAt += step;
-      this.schedule({ dueAt: new Date(dueAt), task: before.task, chat: before.chat, chatName: before.chatName, repeat: before.repeat }, at);
+      const next = { dueAt: new Date(dueAt), task: before.task, chat: before.chat, chatName: before.chatName, repeat: before.repeat, push: before.push };
+      this.schedule(next, at);
     }
   }
 
@@ -213,5 +219,6 @@ function taskOf(row: Row): Task {
     result: text(row.result),
     error: text(row.error),
     repeat: text(row.repeat) as TaskRepeat,
+    push: row.push === undefined || num(row.push) !== 0,
   };
 }

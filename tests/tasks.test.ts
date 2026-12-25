@@ -28,6 +28,7 @@ describe('TaskStore', () => {
       result: '',
       error: '',
       repeat: '',
+      push: true,
     });
     expect(tasks.pending().map((task) => task.id)).toEqual([reminder.id, message.id]);
     expect(tasks.due(NOW)).toEqual([]);
@@ -137,6 +138,15 @@ describe('repeating tasks', () => {
 
     tasks.cancel(after?.id ?? 0, NOW);
     expect(tasks.pending()).toEqual([]);
+  });
+
+  it('keeps a routine without pushes when it comes back', () => {
+    const { tasks } = setup();
+    const daily = tasks.schedule({ dueAt: DUE, task: 'Publicar a memória do dia', chat: '', chatName: '', repeat: 'daily', push: false }, NOW);
+    expect(daily.push).toBe(false);
+    tasks.start(daily.id, DUE);
+    tasks.finish(daily.id, { status: 'done', result: 'ok' }, DUE);
+    expect(tasks.pending()).toMatchObject([{ task: 'Publicar a memória do dia', push: false }]);
   });
 
   it('comes back weekly, and a one-off task does not', () => {

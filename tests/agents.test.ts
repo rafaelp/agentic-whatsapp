@@ -578,5 +578,8 @@ describe('agentic-whatsapp tasks', () => {
     expect(tasksCommand(config, ['cancel', '1'], NOW)[0]).toBe('Ane has no task 1 waiting.');
     expect(tasksCommand(config, ['cancel', '--agent', 'ananda', '1'], NOW)[0]).toBe('Cancelled task 1.');
     expect(() => tasksCommand(config, ['list', '--agent', 'bia'], NOW)).toThrow(/No agent "bia"/);
+
+    tasksCommand(config, ['add', '--agent', 'ananda', '--repeat', 'daily', '--no-push', 'Publicar a memória do dia'], NOW);
+    expect(tasksCommand(config, ['list', '--agent', 'ananda'], NOW).join('\n')).toContain('(daily) (no push) Publicar a memória do dia');
   });
 });

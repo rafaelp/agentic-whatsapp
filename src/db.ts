@@ -217,6 +217,10 @@ const MIGRATIONS = [
   -- is scheduled.
   ALTER TABLE tasks ADD COLUMN repeat TEXT NOT NULL DEFAULT '';
   `,
+  `
+  -- 0: what the task tells the owner never goes out as a push, whatever [push] send says.
+  ALTER TABLE tasks ADD COLUMN push INTEGER NOT NULL DEFAULT 1;
+  `,
 ];
 
 /**

@@ -621,12 +621,14 @@ such as a deploy that finished:
 ```bash
 agentic-whatsapp tasks add --agent ananda "Tell the home chat the site is live at https://example.org"
 agentic-whatsapp tasks add --at "2026-12-24 09:00" --repeat weekly "Remind me of the weekly review"
+agentic-whatsapp tasks add --at "2026-12-16 23:30" --repeat daily --no-push "Publish the notes of the day"
 agentic-whatsapp tasks list [--agent ananda]
 agentic-whatsapp tasks cancel <id>
 ```
 
 A task added this way runs like one you asked for, as a command of yours, so only programs you
-trust should add them.
+trust should add them. With `--no-push`, what the task says never goes out as a [push](#pushes-on-your-phone),
+for a routine you do not need on your phone; a task that fails or is missed still pushes.
 
 - **Only from the home chat.** The task tools are part of [Ane's own settings](#its-own-settings),
   offered only for a command you typed in the home chat. When a task runs, it gets the tools of such

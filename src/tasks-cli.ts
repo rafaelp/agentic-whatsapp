@@ -9,15 +9,17 @@ import { formatLocalTime, parseLocalTime } from './time.js';
 export const TASKS_USAGE = `Usage: agentic-whatsapp tasks <command>
 
   list [--agent ID]                 The tasks still to run, the next one first, and the last ones that ran
-  add [--agent ID] [--at "YYYY-MM-DD HH:MM"] [--chat JID] [--repeat daily|weekly] <task>
+  add [--agent ID] [--at "YYYY-MM-DD HH:MM"] [--chat JID] [--repeat daily|weekly] [--no-push] <task>
                                     Schedule a task for the agent, now unless --at says when: the running
                                     agent does it within seconds of its time, as a command of yours. For
                                     scripts and other programs that need to tell the agent something.
+                                    --no-push: what it says never goes out as a push, for a routine
+                                    (a failure still does).
   cancel [--agent ID] <id>          Cancel a task that has not run yet
 
 --agent picks an agent of [agents] by its key; without it, the main agent.`;
 
-const FLAGS = { withValue: new Set(['--agent', '--at', '--chat', '--repeat']), booleans: new Set<string>() };
+const FLAGS = { withValue: new Set(['--agent', '--at', '--chat', '--repeat']), booleans: new Set(['--no-push']) };
 
 /** `agentic-whatsapp tasks`: the scheduled tasks of an agent, from the command line. */
 export function tasksCommand(main: Config, args: readonly string[], now: Date = new Date()): string[] {
@@ -35,7 +37,7 @@ export function tasksCommand(main: Config, args: readonly string[], now: Date = 
       case 'list': {
         const line = (task: Task) =>
           `${String(task.id).padStart(4)}  ${formatLocalTime(task.dueAt, zone)}  ${task.status.padEnd(9)} ` +
-          `${task.repeat === '' ? '' : `(${task.repeat}) `}${task.chat === '' ? '' : `[${task.chatName || task.chat}] `}${task.task}`;
+          `${task.repeat === '' ? '' : `(${task.repeat}) `}${task.push ? '' : '(no push) '}${task.chat === '' ? '' : `[${task.chatName || task.chat}] `}${task.task}`;
         const pending = tasks.pending();
         const recent = tasks.finished(10);
         return [
@@ -56,7 +58,7 @@ export function tasksCommand(main: Config, args: readonly string[], now: Date = 
         const repeat = flag('--repeat');
         if (repeat !== '' && !TASK_REPEATS.includes(repeat as TaskRepeat)) return ['--repeat takes daily or weekly'];
         if (tasks.pending().length >= MAX_PENDING_TASKS) return [`There are already ${MAX_PENDING_TASKS} tasks waiting.`];
-        const task = tasks.schedule({ dueAt, task: text, chat, chatName: '', repeat: repeat as TaskRepeat }, now);
+        const task = tasks.schedule({ dueAt, task: text, chat, chatName: '', repeat: repeat as TaskRepeat, push: !flags['--no-push'] }, now);
         return [`Scheduled task ${task.id} of ${config.agent.name} for ${formatLocalTime(task.dueAt, zone)} (${zone}).`];
       }
       case 'cancel': {

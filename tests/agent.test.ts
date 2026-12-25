@@ -870,6 +870,20 @@ describe('Agent', () => {
       expect(failed.pushes).toEqual([{ title: 'Ane', text: '⚠️ Scheduled task failed (2026-11-10 12:00, Bob): quota exceeded\nDizer ao Bob…' }]);
     });
 
+    it('pushes nothing a task added without pushes tells the owner, but still its failure', async () => {
+      const routine = await setupTasks([{ type: 'reply', text: 'Memória do dia publicada' }], { push: { send: ['tasks', 'notify'] } });
+      routine.tasks.schedule({ dueAt: NOW, task: 'Publicar a memória do dia', chat: '', chatName: '', push: false }, NOW);
+      await routine.at(NOW);
+      expect(routine.wacli.sent).toHaveLength(1);
+      expect(routine.pushes).toEqual([]);
+
+      const failed = await setupTasks();
+      failed.decider.error = new Error('quota exceeded');
+      failed.tasks.schedule({ dueAt: NOW, task: 'Publicar a memória do dia', chat: '', chatName: '', push: false }, NOW);
+      await failed.at(NOW);
+      expect(failed.pushes).toHaveLength(1);
+    });
+
     it('pushes other messages to the owner only with push.send = ["notify"]', async () => {
       const deliver = async (setup: Awaited<ReturnType<typeof setupTasks>>) => {
         setup.agent.handleEvent(payload({ Text: 'me passa o endereço?' }));

@@ -22,7 +22,8 @@ Every version published to npm has a matching `v` tag and GitHub release with th
 - Repeating tasks: `schedule_task` takes `repeat` (`daily` or `weekly`), and the task comes back at
   the same time until cancelled.
 - `agentic-whatsapp tasks list|add|cancel [--agent ID]`: scheduled tasks from the command line, so a
-  script can have the agent tell you something when it happens.
+  script can have the agent tell you something when it happens. `tasks add --no-push`: what the
+  task says never goes out as a push, for a routine such as a daily summary.
 - A SQLite database (`agentic-whatsapp.db` in the state folder), on the SQLite built into Node: every
   message the agent was given, every batch and its decision, every model call with its tokens, cost,
   tools, prompt and answer, and everything it sent. `[storage] save_text = false` keeps no text, and

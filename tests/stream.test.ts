@@ -95,6 +95,7 @@ describe('HighlightRenderer, scheduled tasks', () => {
     result: '',
     error: '',
     repeat: '',
+    push: true,
     ...overrides,
   });
   const entry = (event: NonNullable<Highlight['task']>['event'], overrides: Partial<Highlight> = {}) =>

@@ -680,7 +680,7 @@ export class Agent {
         outputTokens: tokens.outputTokens,
         cost: roundCost(cost),
       });
-      await this.execute(decision.actions, context, undefined, { task: true });
+      await this.execute(decision.actions, context, undefined, { task: true, push: task.push });
       tasks.finish(task.id, { status: 'done', result: taskResult(decision.actions, chatName || chat.split('@')[0] || 'the chat') }, this.now());
       await this.warnNearLimits(context);
     } catch (error) {
@@ -876,10 +876,21 @@ export class Agent {
       });
   }
 
-  /** `task`: the actions of a scheduled task, whose messages to the owner [push] can send as a push. */
-  private async execute(actions: Action[], context: ActionContext, batchId?: number, options: { task?: boolean } = {}): Promise<void> {
+  /**
+   * `task`: the actions of a scheduled task, whose messages to the owner [push] can send as a push.
+   * `push: false`: a task added with --no-push, whose messages never go out as a push.
+   */
+  private async execute(
+    actions: Action[],
+    context: ActionContext,
+    batchId?: number,
+    options: { task?: boolean; push?: boolean } = {},
+  ): Promise<void> {
     const { config, wacli, state, instructions, log, push } = this.deps;
-    const pushes = push !== undefined && (config.push.send.includes('notify') || (options.task === true && config.push.send.includes('tasks')));
+    const pushes =
+      push !== undefined &&
+      options.push !== false &&
+      (config.push.send.includes('notify') || (options.task === true && config.push.send.includes('tasks')));
     await executePlan(planActions(actions, context, config.agent.homeChat), {
       wacli,
       state,
